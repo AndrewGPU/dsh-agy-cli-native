@@ -175,6 +175,16 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     }
   }
 
+  async function retireBridge(entry) {
+    const bridge = entry.bridge;
+    if (!bridge) return;
+    await bridge.close();
+    if (entry.bridge === bridge) {
+      entry.bridge = undefined;
+      entry.bridgeTask = undefined;
+    }
+  }
+
   function close(entry) {
     if (entry.closing) return entry.closing;
     clearTimeout(entry.timer);
@@ -248,8 +258,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       clearTimeout(entry.timer);
       entry.key = key;
       if (tools.length) {
-        entry.bridgeTask = createBridge(ctx, toolContext);
-        entry.bridge = await entry.bridgeTask;
+        entry.bridgeTask = createBridge(ctx, toolContext).then(bridge => { entry.bridge = bridge; return bridge; });
+        await entry.bridgeTask;
       }
       checkLive(signal);
       taken = true;
@@ -277,7 +287,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     if (catalog) catalog.entry = entry;
     entries.add(entry);
     entry.spawn = (async () => {
-      entry.cwd = await mkdtemp(join(tmpdir(), 'dsh-agy-'));
+      entry.cwd = await mkdtemp(join(tmpdir(), 'agy-'));
       checkLive(signal);
       ensureRunning(entry.controller.signal);
       if (tools.length) entry.bridge = await createBridge(ctx, toolContext);
@@ -329,8 +339,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   function bindBridge(entry, request, signal, sessionId) {
     if (!entry.bridge) return;
     if (!request || toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+    if (sessionId !== undefined) {
+      if (!entry.bound || entry.bridge.attach(sessionId, signal) !== true) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+      return;
+    }
     entry.bound = true;
-    if (entry.bridge.bind(request.options, sessionId, signal) !== true) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+    if (entry.bridge.bind(request.options, undefined, signal) !== true) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
   }
 
   async function startSession(entry, signal, request) {
@@ -338,6 +352,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     checkLive(signal);
     // Eager discovery can call tools/list before session/new has returned its ID.
     bindBridge(entry, request, signal);
+    if (entry.key !== undefined && entry.bridge) startWarm(entry.backend);
     const mcpServers = entry.bridge ? [entry.bridge.server] : [];
     return waitFor(openSession(entry.rpc, { cwd: entry.cwd, signal, mcpServers }), signal);
   }
@@ -416,20 +431,14 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     const key = options.purpose == null && nonempty(options.sessionId) ? options.sessionId : undefined;
     let entry;
     let committed = false;
+    let settled = false;
     let terminal;
     let streamError;
-    let offInbox;
     let done = false;
-    let steering = false;
-    let toolActivity = false;
-    let hasVisibleText = false;
     let wake;
-    const observedSteers = new Set();
     const notify = () => wake?.();
     const release = () => { if (activeKeys.get(key) === signal) activeKeys.delete(key); };
     const onAbort = () => {
-      try { offInbox?.(); } catch { /* advisory subscription */ }
-      offInbox = undefined;
       if (entry) void close(entry).catch(() => {}).finally(release);
     };
     signal.addEventListener('abort', onAbort, { once: true });
@@ -444,6 +453,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           (options.tools != null && !Array.isArray(options.tools))) throw failure('AGY_INVALID_REQUEST');
       const context = options.tools?.length ? toolContext.get(options) : undefined;
       if (options.tools?.length && !context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+      const hostSession = context?.session;
       if (key !== undefined) {
         if (activeKeys.has(key)) throw failure('AGY_SESSION_BUSY');
         activeKeys.set(key, signal);
@@ -455,37 +465,29 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const settings = structuredClone({ model: options.model, effort: options.reasoningEffort,
         tools: options.tools ?? [], toolHistory: options.toolHistory });
       const request = context && { context, options: { ...options, tools: settings.tools } };
-      // Listen before session setup and attachment preparation: a user may
-      // queue a next step while those asynchronous operations are in flight.
-      // Only identities observed during this turn qualify; messages for
-      // another agent must never shorten this prompt.
-      const agent = key === undefined ? undefined : context?.agent ?? ctx.get?.('agents')?.get?.(key);
-      if (agent && agent.session?.id === key && Array.isArray(agent.inbox?.nextStep) && typeof ctx.on === 'function') {
-        offInbox = ctx.on('agent/inbox/inserted', ({ agent: owner, message } = {}) => {
-          if (owner !== agent || message?.source?.kind !== 'user' ||
-              !agent.inbox.nextStep.includes(message) || toolActivity || done || steering || signal.aborted) return;
-          observedSteers.add(message);
-          notify();
-        });
-      }
       let skip = 0;
       let preparedHistory;
       let updateEffort = false;
+      let resumeTools = false;
       let restoring = false;
       let targetEffort;
       if (entry) {
         if (!entry.rpc.closed) {
           const sameSettings = isDeepStrictEqual(entry.settings, settings);
+          const sameToolOwner = !settings.tools.length ||
+            (entry.resumableTools && context?.agent === entry.agentRef?.deref() &&
+              hostSession === entry.hostSessionRef?.deref() && typeof entry.session?.resume === 'function');
           restoring = !sameSettings && settings.effort === undefined;
           targetEffort = nonempty(settings.effort) ? settings.effort
             : restoring ? entry.session?.defaultEffort?.() : undefined;
           const canUpdateEffort = !sameSettings && key !== undefined && !entry.bridge &&
-            !settings.tools.length && nonempty(targetEffort) &&
+            sameToolOwner && nonempty(targetEffort) &&
             isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
-          if (sameSettings || canUpdateEffort) {
+          if ((sameSettings && sameToolOwner) || canUpdateEffort) {
             preparedHistory = prepareHistory(messages, entry.previous);
             skip = preparedHistory?.length ?? 0;
             updateEffort = Boolean(skip) && canUpdateEffort;
+            resumeTools = Boolean(skip && settings.tools.length);
           }
         }
         if (!skip) {
@@ -502,11 +504,38 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           ensureRunning(scoped);
           entry.settings = settings;
         } catch (error) {
-          ensureRunning(scoped);
+          checkLive(scoped);
           if (!restoring || entry.rpc.closed || error?.rpcCode === -32800 ||
               !['AGY_CONFIG_REJECTED', 'AGY_EFFORT_UNAVAILABLE', 'RPC_REJECTED'].includes(error?.code)) throw error;
+          if (request && toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
           await close(entry);
           entry = undefined;
+          entry = await newEntry(key, backend, signal, settings);
+          scoped = AbortSignal.any([signal, entry.controller.signal]);
+          skip = 0;
+          preparedHistory = undefined;
+          resumeTools = false;
+        }
+      }
+      if (resumeTools) {
+        try {
+          // The previous turn's server is gone. Make a fresh, request-scoped
+          // server and authorize it only while ACP reattaches to this session.
+          entry.bridgeTask = createBridge(ctx, toolContext).then(bridge => { entry.bridge = bridge; return bridge; });
+          await waitFor(entry.bridgeTask, scoped);
+          checkLive(scoped);
+          bindBridge(entry, request, scoped);
+          await waitFor(entry.session.resume([entry.bridge.server], scoped), scoped);
+          checkLive(scoped);
+          if (!entry.bridge.listed) throw failure('AGY_MCP_UNSUPPORTED');
+        } catch (error) {
+          // No prompt was submitted yet. A failed reattachment may cold-start
+          // once, but never turn cancellation or revoked authority into retry.
+          checkLive(scoped);
+          if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.rpcCode === -32800 ||
+              error?.code === 'AGY_TOOL_CONTEXT_UNAVAILABLE') throw error;
+          if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+          await close(entry);
           entry = await newEntry(key, backend, signal, settings);
           scoped = AbortSignal.any([signal, entry.controller.signal]);
           skip = 0;
@@ -533,18 +562,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const queue = [];
       const visible = [];
       let response;
-      const promptController = new AbortController();
       let size = 0;
       let chunks = 0;
-      // A host next-step message stays in the inbox. Once visible text has
-      // reached the host, end this ACP prompt only before any tool activity;
-      // the host's next step consumes the message after a normal finish.
       const onUpdate = params => {
-        if (scoped.aborted || steering || streamError || done || params?.sessionId !== sessionId) return;
+        if (scoped.aborted || streamError || done || params?.sessionId !== sessionId) return;
         const update = params.update;
         if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
-          toolActivity = true;
-          observedSteers.clear();
           let observed = false;
           try { observed = entry.bridge?.observe(params) === true; }
           catch { /* An unrecognized update is denied below. */ }
@@ -576,48 +599,24 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         notify();
       };
       // Observe rejection even if the consumer stops before awaiting the next chunk.
-      const promptDone = entry.rpc.request('session/prompt', { sessionId, prompt }, {
-        signal: AbortSignal.any([scoped, promptController.signal]), timeoutMs: idleTimeoutMs, onUpdate,
+      entry.rpc.request('session/prompt', { sessionId, prompt }, {
+        signal: scoped, timeoutMs: idleTimeoutMs, onUpdate,
       }).then(result => { response = result; }, error => { streamError ??= error; })
         .then(() => {
-          try { unbind(entry); } catch (error) { streamError ??= error; }
+          try { settled = entry.bridge?.settled === true; }
+          catch (error) { streamError ??= error; }
+          finally {
+            try { unbind(entry); } catch (error) { streamError ??= error; }
+          }
           done = true;
           notify();
         });
-      if (key !== undefined && entry.bridge) startWarm(backend);
-      const canSteer = () => !done && !toolActivity && !steering && hasVisibleText && !scoped.aborted &&
-        observedSteers.size > 0 && agent?.inbox?.nextStep?.some(message =>
-          observedSteers.has(message) && message?.source?.kind === 'user');
-      const maybeSteer = async () => {
-        if (!canSteer()) return false;
-        // Revoke DSH tool authority before yielding another chunk. An ACP tool
-        // call already observed above permanently disables this route.
-        steering = true;
-        unbind(entry);
-        promptController.abort();
-        await promptDone;
-        if (signal.aborted) throw failure('ABORTED');
-        // Only our dedicated prompt cancellation is a successful steer.
-        if (streamError?.code !== 'ABORT_ERR') {
-          if (streamError) throw streamError;
-          return false;
-        }
-        streamError = undefined;
-        // Complete transport and bridge teardown before the next block-end
-        // yield can pause consumption; do not abort the host's turn signal.
-        await close(entry);
-        ensureRunning(signal);
-        return true;
-      };
-
       let index = -1;
       let blockType;
       let parts = [];
-      let steered = false;
       for (;;) {
         if (streamError) throw safeFailure(streamError, signal);
         ensureRunning(scoped);
-        if (canSteer() && await maybeSteer()) { steered = true; break; }
         if (!queue.length) {
           if (done) break;
           await waitFor(new Promise(resolve => { wake = resolve; }), scoped);
@@ -627,7 +626,6 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         for (const delta of queue.splice(0)) {
           if (streamError) throw safeFailure(streamError, signal);
           ensureRunning(scoped);
-          if (canSteer() && await maybeSteer()) { steered = true; break; }
           if (delta.type !== blockType) {
             if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: parts.join('') } };
             ensureRunning(scoped);
@@ -638,38 +636,43 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           }
           const text = delta.parts ? delta.parts.join('') : delta.text;
           parts.push(text);
-          if (blockType === 'text') {
-            visible.push(text);
-            if (!hasVisibleText && /\S/u.test(text)) hasVisibleText = true;
-          }
+          if (blockType === 'text') visible.push(text);
           yield { type: `${blockType}-delta`, index, text };
         }
-        if (steered) break;
       }
-      const reason = steered ? { kind: 'stop' } : finishReason(response?.stopReason);
+      const reason = finishReason(response?.stopReason);
       if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: parts.join('') } };
-      ensureRunning(steered ? signal : scoped);
+      ensureRunning(scoped);
       const usage = parseUsage(response?.usage);
       if (usage) yield { type: 'usage', usage };
-      ensureRunning(steered ? signal : scoped);
+      ensureRunning(scoped);
       // MCP HTTP has no ACP turn identifier: never carry a bridge across prompts.
-      if (!steered && key !== undefined && !entry.bridge && response.stopReason === 'end_turn' && !entry.rpc.closed) {
+      // A settled tool turn may retain only its ACP session and verified digest.
+      if (key !== undefined && response.stopReason === 'end_turn' && !entry.rpc.closed &&
+          (!entry.bridge || (settled && typeof entry.session.resume === 'function'))) {
         const assistantText = visible.join('');
         entry.previous = preparedHistory ? snapshotPrepared(preparedHistory, assistantText) : snapshot(messages, assistantText);
         committed = Boolean(entry.previous);
+        entry.resumableTools = Boolean(entry.bridge);
+        if (entry.resumableTools) {
+          entry.agentRef = new WeakRef(context.agent);
+          entry.hostSessionRef = new WeakRef(hostSession);
+        }
       }
       terminal = { type: 'finish', reason };
     } catch (error) {
       throw safeFailure(streamError ?? error, signal);
     } finally {
       signal.removeEventListener('abort', onAbort);
-      try { offInbox?.(); } catch { /* advisory subscription */ }
       try {
         if (entry) {
           if (committed && !disposed && !signal.aborted && !entry.closing && entry.backend === currentConfig.backend) {
-            try { unbind(entry); }
-            catch (error) { await close(entry); throw error; }
-            park(entry);
+            try {
+              unbind(entry);
+              await retireBridge(entry);
+            } catch (error) { await close(entry); throw error; }
+            if (!entry.closing && !signal.aborted && !disposed && entry.backend === currentConfig.backend) park(entry);
+            else await close(entry);
           } else await close(entry);
         }
       } catch (error) {

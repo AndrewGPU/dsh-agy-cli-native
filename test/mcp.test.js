@@ -379,3 +379,89 @@ test('MCP aborts in-flight work when its call, authorization, or transport ends'
     }
   }
 });
+
+test('bridge listed requires an authenticated nonempty live list in this lease', deadline, async t => {
+  const f = await fixture(t);
+  assert.match(f.bridge.server.name, /^host_[0-9a-f]{24}$/);
+  assert.equal(f.bridge.listed, false);
+  assert.deepEqual(await f.list(), []);
+  await f.assemble();
+  assert.deepEqual(await f.request('ping'), {});
+  assert.equal(f.bridge.listed, false);
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.equal(await f.request('tools/list', undefined, { 'x-dsh-mcp-token': '0'.repeat(64) }), 403);
+  assert.equal(f.bridge.listed, false);
+  assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
+  assert.equal(f.bridge.listed, true);
+  f.visible.delete('allowed');
+  assert.deepEqual(await f.list(), ['duplicate']);
+  assert.equal(f.bridge.listed, false, 'an observed withdrawal invalidates discovery');
+  f.visible.set('allowed', f.allowed);
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  assert.equal(f.bridge.listed, false, 'a new lease does not inherit discovery');
+  f.visible.delete('allowed');
+  f.visible.delete('duplicate');
+  assert.deepEqual(await f.list(), []);
+  assert.equal(f.bridge.listed, false, 'empty lists do not prove discovery');
+  f.bridge.unbind();
+  assert.equal(f.bridge.listed, false);
+});
+
+test('bridge settled requires a live ACP lease with every observed call finished', deadline, async t => {
+  const f = await fixture(t);
+  assert.equal(f.bridge.settled, false);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.equal(f.bridge.settled, false, 'prebinding is not an ACP session');
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  assert.equal(f.bridge.settled, true, 'zero observed calls are settled');
+  const update = f.authorize();
+  assert.equal(f.bridge.settled, false);
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
+  assert.equal(f.bridge.settled, false, 'execution alone is not an ACP terminal update');
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: update.toolCallId, status: 'completed' }), true);
+  assert.equal(f.bridge.settled, true);
+  f.authorize();
+  assert.equal(f.bridge.settled, false, 'a fresh grant leaves a call outstanding');
+  f.bridge.unbind();
+  assert.equal(f.bridge.settled, false);
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  assert.equal(f.bridge.settled, true, 'new lease resets observations');
+  f.controller.abort();
+  assert.equal(f.bridge.settled, false, 'revoked lease is not settled');
+});
+
+test('bridge attach promotes a live pre-bind lease without re-cloning schemas', deadline, async t => {
+  const f = await fixture(t);
+  let clones = 0, checks = 0;
+  f.options.tools = [{ name: 'allowed', description: 'allowed', parameters: { type: 'object', get properties() { clones++; return {}; } } }, f.visible.get('duplicate')];
+  const admitted = new Map([[f.allowed.name, f.allowed], ['duplicate', f.visible.get('duplicate')]]);
+  f.tools.definitions = agent => { checks++; assert.equal(agent, f.agent); return [...f.visible.values()]; };
+  const toolSet = { view: agent => agent === f.agent ? new Map(admitted) : new Map() };
+  const adapter = new AbortController();
+  await f.assemble({ toolSet });
+  checks = 0;
+  assert.equal(f.bridge.bind(f.options, undefined, adapter.signal), true);
+  assert.equal(f.observe(f.makeCall()), false);
+  assert.equal((await f.call()).isError, true);
+  assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
+  assert.equal(f.bridge.attach('acp-a', adapter.signal), true);
+  assert.deepEqual([clones, checks, f.bridge.listed, f.bridge.settled], [1, 3, true, true]);
+  f.authorize();
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
+  assert.equal(f.bridge.attach('acp-a', adapter.signal), false);
+  assert.equal(f.bridge.bind(f.options, undefined, adapter.signal), true);
+  admitted.delete('duplicate');
+  assert.deepEqual(await f.list(), ['allowed']);
+  admitted.set('duplicate', f.visible.get('duplicate'));
+  assert.equal(f.bridge.attach('acp-a', adapter.signal), true);
+  assert.deepEqual(await f.list(), ['allowed'], 'withdrawn tool cannot resurrect on attach');
+  assert.equal(f.bridge.listed, false);
+  assert.equal(f.bridge.attach('acp-a', new AbortController().signal), false);
+  assert.equal(f.bridge.bind(f.options, undefined, adapter.signal), true);
+  assert.throws(() => f.bridge.attach('acp-b', adapter.signal), /another ACP session/);
+  assert.equal(f.bridge.bind(f.options, undefined, adapter.signal), true);
+  await f.assemble({ toolSet });
+  assert.equal(f.bridge.attach('acp-a', adapter.signal), false);
+  assert.deepEqual(await f.list(), []);
+});

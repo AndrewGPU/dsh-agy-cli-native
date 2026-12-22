@@ -1,6 +1,6 @@
 {
   "name": "dsh-agy-cli-native",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "description": "Native DeepSeek Harness model provider backed by the local Antigravity CLI",
   "author": { "name": "andrew", "email": "freegpu1@gmail.com" },

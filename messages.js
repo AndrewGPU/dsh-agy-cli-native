@@ -16,7 +16,7 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
     throw new TypeError('Expected a durable DSH attachment reference.');
   }
   const note = reason => attachmentNote(type, ref, reason);
-  if (block.offloaded === true) return note('offloaded by DSH; bytes not included');
+  if (block.offloaded === true) return note('offloaded by host; bytes not included');
   if (!current) return note('historical attachment; bytes not replayed');
   const maxBytes = Math.min(ATTACHMENT_LIMIT, budget.remaining);
   if (type === 'image') {
@@ -87,7 +87,7 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
     const parts = [];
     switch (role) {
       case 'system': case 'developer':
-        if (content.length) parts.push(text(leading ? `[DSH ${role} context]\n` : `[Historical ${role} message — context only]\n`));
+        if (content.length) parts.push(text(leading ? `[${role} context]\n` : `[Historical ${role} message — context only]\n`));
         break;
       case 'user':
         if (!plain) parts.push(text(index === current ? '[Current user message]\n' : '[Historical user message]\n'));
@@ -138,31 +138,62 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const preparedMarker = Symbol('validated history input');
 
-function updateInputHash(hash, message) {
-  const { role, content } = message ?? {};
-  if (role !== 'system' && role !== 'developer' && role !== 'user' && role !== 'assistant') return false;
-  if (!Array.isArray(content)) return false;
+function updateInputHash(hash, message, leading) {
+  const { role, content, toolCallId, isError } = message ?? {};
+  if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) return false;
+  if (role === 'tool' && (typeof toolCallId !== 'string' || !toolCallId)) return false;
+  const visible = [];
   for (const block of content) {
-    if (block?.type !== 'text' && block?.type !== 'reasoning' && block?.type !== 'thinking'
-        && block?.type !== 'image' && block?.type !== 'file') return false;
+    switch (block?.type) {
+      case 'text':
+        if (typeof block.text !== 'string') return false;
+        visible.push(['text', block.text]);
+        break;
+      case 'reasoning': case 'thinking':
+        break;
+      case 'image': case 'file': {
+        const ref = block.attachment;
+        if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) return false;
+        visible.push([block.type, block.offloaded === true, ref]);
+        break;
+      }
+      case 'tool-call':
+        if (role !== 'assistant' || ![block.id, block.name, block.arguments].every(v => typeof v === 'string')) return false;
+        visible.push(['tool-call', block.id, block.name, block.arguments]);
+        break;
+      case 'tool-addition': case 'tool-removal':
+        if (role !== 'developer' || typeof block.toolName !== 'string') return false;
+        visible.push([block.type, block.toolName]);
+        break;
+      default:
+        return false;
+    }
   }
+  // Once leading context has ended, an assistant without visible blocks leaves no replay trace or header.
+  if (role === 'assistant' && !leading && !visible.length) return true;
   // A request-only user input may acquire an ID on persistence. Compare all
-  // model-facing content, not IDs, provider metadata or object identity.
-  hash.update(JSON.stringify([role, content])).update('\n');
+  // model-facing content, not IDs, provider metadata, hidden reasoning or object identity.
+  const entry = role === 'tool' ? [role, toolCallId, isError === true, visible]
+    : role === 'system' || role === 'developer' ? [role, content.length > 0, visible]
+    : [role, visible];
+  hash.update(JSON.stringify(entry)).update('\n');
   return true;
 }
 
-function inputDigest(messages, count) {
-  const hash = createHash('sha256');
-  for (let i = 0; i < count; i++) if (!updateInputHash(hash, messages[i])) return;
-  return hash.digest('hex');
+function inputHash(messages, end, start = 0, hash = createHash('sha256'), leading = true) {
+  for (let i = start; i < end; i++) {
+    const message = messages[i];
+    if (!updateInputHash(hash, message, leading)) return;
+    if (message.role !== 'system' && message.role !== 'developer') leading = false;
+  }
+  return hash;
 }
 
 /** Save only counts and digests, using the full input and exact visible output. */
 export function snapshot(messages, assistantText) {
   if (!Array.isArray(messages) || messages.at(-1)?.role !== 'user'
       || typeof assistantText !== 'string' || !assistantText.length) return;
-  const input = inputDigest(messages, messages.length);
+  const input = inputHash(messages, messages.length)?.digest('hex');
   if (input) return Object.freeze({ count: messages.length, input, output: digest(assistantText) });
 }
 
@@ -175,12 +206,14 @@ export function snapshotPrepared(prepared, assistantText) {
 /** Validate an existing session and hash the new full input in one pass. */
 export function prepareHistory(messages, previous) {
   const count = previous?.count;
-  if (!Array.isArray(messages) || !Number.isSafeInteger(count) || count < 1 || messages.length <= count + 1
-      || typeof previous.input !== 'string' || typeof previous.output !== 'string'
-      || messages[count - 1]?.role !== 'user') return;
-  const assistant = messages[count];
+  if (!Array.isArray(messages) || !Number.isSafeInteger(count) || count < 1 || messages.length < 3
+      || typeof previous.input !== 'string' || typeof previous.output !== 'string') return;
+  let assistantIndex = messages.length - 1;
+  while (assistantIndex > 0 && messages[assistantIndex]?.role === 'user') assistantIndex--;
+  if (assistantIndex < 1 || assistantIndex === messages.length - 1
+      || messages[assistantIndex - 1]?.role !== 'user') return;
+  const assistant = messages[assistantIndex];
   if (assistant?.role !== 'assistant' || !Array.isArray(assistant.content)) return;
-  for (let i = count + 1; i < messages.length; i++) if (messages[i]?.role !== 'user') return;
   const parts = [];
   for (const block of assistant.content) {
     if (block?.type === 'reasoning' || block?.type === 'thinking') continue;
@@ -188,11 +221,11 @@ export function prepareHistory(messages, previous) {
     parts.push(block.text);
   }
   if (digest(parts.join('')) !== previous.output) return;
-  const hash = createHash('sha256');
-  for (let i = 0; i < count; i++) if (!updateInputHash(hash, messages[i])) return;
-  if (hash.copy().digest('hex') !== previous.input) return;
-  for (let i = count; i < messages.length; i++) if (!updateInputHash(hash, messages[i])) return;
-  return Object.freeze({ length: count + 1, count: messages.length, input: hash.digest('hex'), [preparedMarker]: true });
+  const hash = inputHash(messages, assistantIndex);
+  if (!hash || hash.copy().digest('hex') !== previous.input) return;
+  // assistantIndex follows a verified user message, so leading context has already ended.
+  if (!inputHash(messages, messages.length, assistantIndex, hash, false)) return;
+  return Object.freeze({ length: assistantIndex + 1, count: messages.length, input: hash.digest('hex'), [preparedMarker]: true });
 }
 
 /** Skip the verified input and the assistant response already in the ACP session. */

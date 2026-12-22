@@ -116,10 +116,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     row.argCount = args.length;
     row.flags = args.filter(arg => ['acp', '--stdio', '--disable-telemetry', '--sandbox'].includes(arg));
     row.privacyArgs = args.slice(4);
-  } else if (method === 'session/new') {
+  } else if (method === 'session/new' || method === 'session/resume') {
     const enabledTools = params?._meta?.antigravity?.enabledTools;
     row.mcpCount = Array.isArray(params?.mcpServers) ? params.mcpServers.length : undefined;
     row.toolCount = Array.isArray(enabledTools) ? enabledTools.length : undefined;
+  } else if (method === 'session/prompt') {
+    row.prompt = params?.prompt;
   } else if (method === 'session/set_config_option') {
     row.configId = params?.configId;
     if (row.configId === 'model') ({ value: row.value, sessionId: row.sessionId } = params);
@@ -218,135 +220,63 @@ test('busy session never sends a concurrent prompt or cancels its running turn',
   }, {}, { trace: true });
 });
 
-test('host next-step input during thinking ends after visible text without consuming inbox', fakeCliTest, async () => {
-  const listeners = new Map();
-  const agent = { session: { id: 'test-session' }, inbox: { nextStep: [] } };
-  const ctx = {
-    get: name => name === 'agents' ? { get: id => id === agent.session.id ? agent : undefined } : undefined,
-    on(event, listener) { listeners.set(event, listener); return () => listeners.delete(event); },
-  };
-  await withPeer(`if (method === 'session/prompt') {
-    chunk('thought', 'thinking');
-    chunk('message', 'visible:' + process.pid);
-    setTimeout(() => respond({ stopReason: 'end_turn' }), 2000);
-  }`, async ({ stream }) => {
-    const controller = new AbortController();
-    const active = stream('first', { signal: controller.signal });
-    assert.deepEqual((await active.next()).value, { type: 'block-start', index: 0, blockType: 'reasoning' });
-    assert.deepEqual((await active.next()).value, { type: 'reasoning-delta', index: 0, text: 'thinking' });
-    const followUp = { id: 'inbox-1', source: { kind: 'user' }, role: 'user', content: [{ type: 'text', text: 'follow up' }] };
-    agent.inbox.nextStep.push(followUp);
-    listeners.get('agent/inbox/inserted')?.({ agent, message: followUp });
-    assert.deepEqual((await active.next()).value, { type: 'block-end', index: 0, block: { type: 'reasoning', text: 'thinking' } });
-    assert.deepEqual((await active.next()).value, { type: 'block-start', index: 1, blockType: 'text' });
-    const delta = (await active.next()).value;
-    assert.match(delta.text, /^visible:[1-9][0-9]*$/);
-    const started = Date.now();
-    assert.deepEqual((await active.next()).value, { type: 'block-end', index: 1, block: { type: 'text', text: delta.text } });
-    assert.throws(() => process.kill(Number(delta.text.split(':')[1]), 0), { code: 'ESRCH' },
-      'the interrupted CLI must be closed before block-end is yielded');
-    assert.deepEqual(await collect(active), [{ type: 'finish', reason: { kind: 'stop' } }]);
-    assert.ok(Date.now() - started < 1500, 'next-step follow-up should not wait for the peer turn');
-    assert.deepEqual(agent.inbox.nextStep, [followUp], 'the host still owns the queued input');
-    assert.equal(controller.signal.aborted, false, 'an adapter steer must not abort the host turn');
-    assert.equal(listeners.has('agent/inbox/inserted'), false);
-  }, ctx);
-});
-
-function steerHost() {
-  const listeners = new Map();
-  const agent = { session: { id: 'test-session' }, inbox: { nextStep: [], nextTurn: [] } };
-  const ctx = {
-    get: name => name === 'agents' ? { get: id => id === agent.session.id ? agent : undefined } : undefined,
-    on(event, listener) { listeners.set(event, listener); return () => listeners.delete(event); },
-  };
-  const insert = message => listeners.get('agent/inbox/inserted')?.({ agent, message });
-  return { agent, listeners, ctx, insert };
-}
-
-test('preparation-period promotion survives newer next-step retraction', fakeCliTest, async () => {
-  const { agent, listeners, ctx, insert } = steerHost();
-  await withPeer(`if (method === 'session/new') {
-    setTimeout(() => respond({ sessionId, configOptions: config() }), 80); continue;
+test('next-step input during thinking or output preserves later deltas, usage, and same-process continuation', fakeCliTest, async () => {
+  for (const phase of ['thinking', 'output']) {
+    const agent = { session: { id: 'test-session' }, inbox: { nextStep: [], nextTurn: [] } };
+    const ctx = { get: name => name === 'agents' ? { get: () => agent } : undefined,
+      on(event) { assert.notEqual(event, 'agent/inbox/inserted'); return () => {}; } };
+    await withPeer(`if (method === 'session/prompt') {
+      const text = params.prompt.at(-1).text;
+      if (text === 'first') {
+        chunk('thought', 'thinking');
+        chunk('message', 'visible:');
+        setTimeout(() => {
+          chunk('message', 'late:' + process.pid);
+          respond({ stopReason: 'end_turn', usage: { inputTokens: 9, outputTokens: 4 } });
+        }, 80);
+      } else {
+        if (params.prompt.length !== 1 || text !== 'follow') throw new Error('Expected only incremental follow-up');
+        chunk('message', 'continued:' + process.pid);
+        respond({ stopReason: 'end_turn' });
+      }
+    }`, async ({ stream, transcript }) => {
+      const active = stream('first');
+      const events = [];
+      while (true) {
+        const event = (await active.next()).value;
+        events.push(event);
+        if ((phase === 'thinking' && event.type === 'reasoning-delta') ||
+            (phase === 'output' && event.type === 'text-delta')) break;
+      }
+      const queued = { id: `queued-${phase}`, source: { kind: 'user' } };
+      const withdrawn = { id: `withdrawn-${phase}`, source: { kind: 'user' } };
+      const followUp = { id: phase, source: { kind: 'user' }, content: [{ type: 'text', text: 'follow' }] };
+      agent.inbox.nextTurn.push(queued);
+      agent.inbox.nextStep.push(withdrawn);
+      agent.inbox.nextStep.pop();
+      agent.inbox.nextStep.push(followUp);
+      events.push(...await collect(active));
+      assert.deepEqual(events.filter(event => event.type === 'text-delta').map(event => event.text),
+        ['visible:', 'late:' + (await transcript()).find(row => row.method === 'session/prompt').pid]);
+      assert.deepEqual(events.find(event => event.type === 'usage')?.usage,
+        { inputTokens: 9, outputTokens: 4, totalTokens: 13 });
+      assert.deepEqual(events.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+      assert.deepEqual(agent.inbox.nextStep, [followUp]);
+      assert.deepEqual(agent.inbox.nextTurn, [queued]);
+      const firstText = events.filter(event => event.type === 'text-delta').map(event => event.text).join('');
+      const second = await collect(stream('follow', { messages: [user('first'), message('assistant', firstText), user('follow')] }));
+      const rows = await transcript();
+      const prompts = rows.filter(row => row.method === 'session/prompt');
+      assert.equal(prompts.length, 2);
+      assert.equal(prompts[0].pid, prompts[1].pid);
+      assert.equal(rows.filter(row => row.method === 'session/new').length, 1);
+      assert.equal(rows.filter(row => row.method === 'session/cancel').length, 0);
+      assert.deepEqual(second.filter(event => event.type === 'text-delta').map(event => event.text),
+        ['continued:' + prompts[0].pid]);
+      assert.deepEqual(agent.inbox.nextStep, [followUp], 'adapter must not consume host inbox');
+      assert.deepEqual(agent.inbox.nextTurn, [queued]);
+    }, ctx, { trace: true });
   }
-  if (method === 'session/prompt') {
-    chunk('message', 'visible');
-    setTimeout(() => respond({ stopReason: 'end_turn' }), 500);
-  }`, async ({ stream, transcript }) => {
-    const active = stream('first');
-    const first = { id: 'promoted', source: { kind: 'user' } };
-    agent.inbox.nextTurn.push(first);
-    const started = active.next();
-    assert.ok(listeners.has('agent/inbox/inserted'));
-    const second = { id: 'withdrawn', source: { kind: 'user' } };
-    agent.inbox.nextTurn.pop();
-    agent.inbox.nextStep.push(first); insert(first);
-    agent.inbox.nextStep.push(second); insert(second);
-    agent.inbox.nextStep.pop();
-    assert.equal((await started).value.type, 'block-start');
-    assert.equal((await active.next()).value.text, 'visible');
-    assert.equal((await collect(active)).at(-1).type, 'finish');
-    assert.ok((await transcript()).some(row => row.method === 'session/cancel'));
-    assert.deepEqual(agent.inbox.nextStep, [first]);
-  }, ctx, { trace: true });
-});
-
-test('withdrawn next-steps do not steer or consume host queue', fakeCliTest, async () => {
-  const { agent, ctx, insert } = steerHost();
-  const old = { id: 'old', source: { kind: 'user' } };
-  agent.inbox.nextStep.push(old);
-  await withPeer(`if (method === 'session/prompt') {
-    chunk('message', 'visible');
-    setTimeout(() => respond({ stopReason: 'end_turn' }), 80);
-  }`, async ({ stream, transcript }) => {
-    const active = stream('first');
-    await active.next(); await active.next();
-    const message = { id: 'withdrawn', source: { kind: 'user' } };
-    agent.inbox.nextStep.push(message); insert(message);
-    agent.inbox.nextStep.pop();
-    agent.inbox.nextTurn.push(message);
-    assert.equal((await collect(active)).at(-1).type, 'finish');
-    assert.equal((await transcript()).some(row => row.method === 'session/cancel'), false);
-    assert.deepEqual(agent.inbox.nextStep, [old]);
-    assert.deepEqual(agent.inbox.nextTurn, [message]);
-  }, ctx, { trace: true });
-});
-
-test('declared but inactive MCP tools do not block a host next-step steer', fakeCliTest, async () => {
-  const listeners = new Map();
-  const agent = { session: { id: 'test-session' }, inbox: { nextStep: [] } };
-  const tool = { name: 'eligible', description: 'Fixture tool', parameters: { type: 'object' } };
-  const toolStep = { agent, declarations: [tool], declares: definition => definition === tool };
-  const services = {
-    agents: { get: id => id === agent.session.id ? agent : undefined },
-    tools: { get: name => name === tool.name ? tool : undefined },
-  };
-  const ctx = {
-    get: name => services[name],
-    on(event, listener) { listeners.set(event, listener); return () => listeners.delete(event); },
-  };
-  await withPeer(`if (method === 'initialize') {
-    respond({ protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } });
-    continue;
-  }
-  if (method === 'session/prompt') {
-    chunk('message', 'visible');
-    setTimeout(() => respond({ stopReason: 'end_turn' }), 2000);
-  }`, async ({ stream }) => {
-    const controller = new AbortController();
-    await listeners.get('system-prompt/assemble')?.({}, {
-      agent, session: agent.session, signal: controller.signal, modelSelection: { provider }, toolStep,
-    }, async () => ({}));
-    const active = stream('first', { signal: controller.signal, tools: [tool] });
-    assert.equal((await active.next()).value.type, 'block-start');
-    assert.equal((await active.next()).value.text, 'visible');
-    const followUp = { id: 'inbox-tools', source: { kind: 'user' } };
-    agent.inbox.nextStep.push(followUp);
-    listeners.get('agent/inbox/inserted')?.({ agent, message: followUp });
-    assert.deepEqual((await collect(active)).at(-1), { type: 'finish', reason: { kind: 'stop' } });
-    assert.deepEqual(agent.inbox.nextStep, [followUp]);
-    assert.equal(controller.signal.aborted, false);
-  }, ctx);
 });
 
 test('deducts cache from input only when the reported total confirms folded accounting', fakeCliTest, async () => {
@@ -381,7 +311,6 @@ test('normalizes peer cancellation and rejects unadvertised native tools', fakeC
 
 test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly once', fakeCliTest, async () => {
   let assemble;
-  let inserted;
   const agent = { session: { id: 'test-session' }, inbox: { nextStep: [] } };
   const tool = { name: 'eligible', description: 'Local fixture tool', parameters: { type: 'object', properties: { n: { type: 'number' } } } };
   const toolStep = { agent, declarations: [tool], declares: definition => definition === tool };
@@ -402,10 +331,9 @@ test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly 
   const ctx = {
     on(event, listener) {
       if (event === 'system-prompt/assemble') assemble = listener;
-      if (event === 'agent/inbox/inserted') inserted = listener;
+      assert.notEqual(event, 'agent/inbox/inserted');
       return () => {
         if (event === 'system-prompt/assemble') assemble = undefined;
-        if (event === 'agent/inbox/inserted') inserted = undefined;
       };
     },
     get: name => services[name],
@@ -469,7 +397,6 @@ test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly 
     assert.equal(delta.type, 'text-delta');
     const followUp = { id: 'after-tool', source: { kind: 'user' } };
     agent.inbox.nextStep.push(followUp);
-    inserted?.({ agent, message: followUp });
     const events = [first, delta, ...await collect(active)];
     assert.deepEqual(events.map(event => event.type), ['block-start', 'text-delta', 'block-end', 'usage', 'finish']);
     assert.match(events[1].text, /^local result:[1-9][0-9]*$/);
@@ -772,6 +699,24 @@ test('explicit iterator return cancels a pending prompt and releases its session
   });
 });
 
+test('explicit user abort cancels the active prompt and permits a fresh request', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', 'ready');
+    if (params.prompt[0].text !== 'stall') respond({ stopReason: 'end_turn' });
+  }`, async ({ stream, transcript }) => {
+    const controller = new AbortController();
+    const active = stream('stall', { signal: controller.signal });
+    await active.next(); await active.next();
+    const pending = assert.rejects(active.next(), { code: 'ABORTED' });
+    controller.abort();
+    await pending;
+    assert.equal((await collect(stream('after'))).at(-1).type, 'finish');
+    const rows = await transcript();
+    assert.equal(rows.filter(row => row.method === 'session/prompt').length, 2);
+    assert.ok(rows.some(row => row.method === 'session/cancel'));
+  }, {}, { trace: true });
+});
+
 test('reuses idle text sessions on explicit effort changes and restores initial effort', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/set_config_option') memo.sets = (memo.sets ?? 0) + 1;
   if (method === 'session/prompt') {
@@ -979,25 +924,160 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
       const before = await transcript();
       const spawned = before.filter(row => row.method === 'spawn');
       assert.equal(spawned.length, maxProcesses, 'only a spare slot may launch the warm process');
-      assert.equal(spawned[0].pid, firstPid);
-      assert.equal(before.filter(row => row.method === 'initialize').length, 1,
+      assert.equal(new Set(spawned.map(row => row.pid)).size, maxProcesses);
+      assert.ok(spawned.some(row => row.pid === firstPid), 'the active CLI must be among the spawned processes');
+      assert.deepEqual(before.filter(row => row.method === 'initialize').map(row => row.pid), [firstPid],
         'a warm process must not initialize before a request claims it');
-      assert.equal(before.filter(row => row.method === 'session/new').length, 1,
+      assert.deepEqual(before.filter(row => row.method === 'session/new').map(row => row.pid), [firstPid],
         'a warm process must not open a session before a request claims it');
       const second = await collect(stream('plain', { tools: [] }));
       const secondPid = Number(second.find(event => event.type === 'text-delta').text);
       assert.notEqual(secondPid, firstPid, 'the tool bridge and ACP session must not carry to the next request');
       const rows = await transcript();
       const sessions = rows.filter(row => row.method === 'session/new');
-      assert.equal(rows.filter(row => row.method === 'initialize').length, 2,
-        'the claimed warm CLI must not initialize twice');
-      assert.deepEqual(sessions.map(row => row.mcpCount), [1, 0]);
-      assert.equal(new Set(sessions.map(row => row.pid)).size, 2);
+      assert.deepEqual(rows.filter(row => row.method === 'initialize').map(row => row.pid).sort(),
+        [firstPid, secondPid].sort(), 'each CLI initializes exactly once');
+      assert.deepEqual(sessions.map(row => [row.pid, row.mcpCount]), [[firstPid, 1], [secondPid, 0]]);
       const launched = rows.filter(row => row.method === 'spawn');
       assert.equal(launched.length, 2, 'the second request uses the spare or starts its own CLI');
-      assert.equal(launched[1].pid, secondPid);
-      if (maxProcesses === 2) assert.equal(spawned[1].pid, secondPid,
-        'the second request must claim the already started process');
+      assert.deepEqual(new Set(launched.map(row => row.pid)), new Set([firstPid, secondPid]));
+      if (maxProcesses === 2) {
+        const idlePid = spawned.find(row => row.pid !== firstPid)?.pid;
+        assert.equal(secondPid, idlePid, 'the second request must claim the already started idle process');
+      }
     }, ctx, { trace: 'spawn', maxProcesses });
   }
 });
+
+function resumeToolHost() {
+  let assemble;
+  const agent = { session: { id: 'test-session' } };
+  const tool = { name: 'eligible', description: 'fixture', parameters: { type: 'object' } };
+  const services = { agents: { get: id => id === agent.session.id ? agent : undefined },
+    tools: { get: (name, owner) => name === tool.name && owner === agent ? tool : undefined } };
+  return {
+    tool,
+    ctx: { on(event, callback) { if (event === 'system-prompt/assemble') assemble = callback; return () => {}; },
+      get: name => services[name] },
+    async bind(signal) {
+      assert.ok(assemble);
+      const toolStep = { agent, declarations: [tool], declares: definition => definition === tool };
+      await assemble({}, { agent, session: agent.session, signal, modelSelection: { provider }, toolStep }, async () => ({}));
+      return toolStep;
+    },
+  };
+}
+
+for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift', 'effort-switch', 'effort-restore']) {
+  test({ confirmed: 'MCP resume rotates bridge on the same CLI and sends only incremental history',
+    unconfirmed: 'unconfirmed MCP resume cold-rebuilds once before prompt with complete history',
+    unlisted: 'MCP resume without pre-bind tools/list cold-rebuilds before prompt',
+    'no-effort': 'MCP resume without requested effort or thought_level sends only incremental history',
+    'no-effort-bad': 'MCP resume rejects missing-id thought category and cold-rebuilds',
+    'no-effort-drift': 'MCP resume rejects added thought_level when absent originally and cold-rebuilds',
+    'effort-switch': 'MCP resume switches effort on the same model and CLI with incremental history',
+    'effort-restore': 'MCP resume restores initial effort on the same model and CLI with incremental history' }[mode], fakeCliTest, async () => {
+    const host = resumeToolHost();
+    const effortMode = mode.startsWith('effort-');
+    const expectedEffort = mode === 'effort-switch' ? 'max' : 'high';
+    const initialConfig = mode === 'no-effort-bad'
+      ? "[config()[0], { category: 'thought', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }]"
+      : mode.startsWith('no-effort') ? '[config()[0]]' : 'config()';
+    const resumeReply = mode === 'unconfirmed' ? '{}'
+      : `{ configOptions: ${mode === 'no-effort' ? '[config()[0]]' : 'config()'} }`;
+    await withPeer(`if (method === 'initialize') {
+      respond({ protocolVersion: 1, agentCapabilities: {
+        sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true },
+      } });
+      continue;
+    }
+    if (method === 'session/new') {
+      if (params.mcpServers.length !== 1) throw new Error('Expected one MCP server');
+      memo.old ??= params.mcpServers[0];
+      memo.cwd ??= params.cwd;
+      respond({ sessionId, configOptions: ${initialConfig} });
+      continue;
+    }
+    if (method === 'session/resume') {
+      if (params.sessionId !== sessionId || params.cwd !== memo.cwd || params.mcpServers.length !== 1)
+        throw new Error('Wrong resume identity');
+      const next = params.mcpServers[0], old = memo.old;
+      if (next.url === old.url || new URL(next.url).pathname === new URL(old.url).pathname ||
+          next.headers[0].value === old.headers[0].value) throw new Error('Bridge did not rotate');
+      const post = (server, headers = server.headers) => fetch(server.url, {
+        method: 'POST', signal: AbortSignal.timeout(1000),
+        headers: { 'content-type': 'application/json', ...Object.fromEntries(headers.map(h => [h.name, h.value])) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      if ((await post(next, old.headers)).status !== 403) throw new Error('Old token accepted');
+      if (${mode !== 'unlisted'}) {
+        const listed = await post(next);
+        if (listed.status !== 200 || (await listed.json()).result?.tools?.map(t => t.name).join(',') !== 'eligible')
+          throw new Error('Pre-bind discovery failed');
+      }
+      let oldRejected = false;
+      try { const response = await post(old); oldRejected = response.status === 403 || response.status === 404; }
+      catch { oldRejected = true; }
+      if (!oldRejected) throw new Error('Old bridge remained accessible');
+      respond(${resumeReply});
+      continue;
+    }
+    if (method === 'session/prompt') {
+      if (${effortMode} && params.prompt.some(part => part.text?.includes('beta')) && (model !== 'fake-pro' || effort !== '${expectedEffort}'))
+        throw new Error('Wrong final model or effort: ' + model + ':' + effort);
+      chunk('message', params.prompt.some(part => part.text?.includes('beta')) ? 'visible-two' : 'visible-one');
+      respond({ stopReason: 'end_turn' });
+      continue;
+    }`, async ({ stream, transcript }) => {
+      const firstSignal = new AbortController().signal;
+      const firstStep = await host.bind(firstSignal);
+      const first = await collect(stream('alpha', {
+        signal: firstSignal, tools: [host.tool],
+        ...(effortMode ? { model: 'fake-pro', ...(mode === 'effort-restore' ? { reasoningEffort: 'max' } : {}) } : {}),
+      }));
+      assert.equal(first.find(event => event.type === 'text-delta')?.text, 'visible-one');
+      assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+      const secondSignal = new AbortController().signal;
+      const secondStep = await host.bind(secondSignal);
+      assert.notEqual(secondSignal, firstSignal);
+      assert.notEqual(secondStep, firstStep);
+      assert.equal(secondStep.declarations[0], firstStep.declarations[0]);
+      const history = [user('alpha'), message('assistant', 'visible-one'), user('beta')];
+      const second = await collect(stream('beta', {
+        signal: secondSignal, tools: [host.tool], messages: history,
+        ...(effortMode ? { model: 'fake-pro', ...(mode === 'effort-switch' ? { reasoningEffort: 'max' } : {}) } : {}),
+      }));
+      assert.equal(second.find(event => event.type === 'text-delta')?.text, 'visible-two');
+      assert.deepEqual(second.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+      const rows = await transcript();
+      const opens = rows.filter(row => row.method === 'session/new');
+      const resumes = rows.filter(row => row.method === 'session/resume');
+      const prompts = rows.filter(row => row.method === 'session/prompt');
+      const preRejected = mode === 'no-effort-bad';
+      assert.equal(resumes.length, preRejected ? 0 : 1);
+      assert.equal(prompts.length, 2, 'no speculative or duplicate prompt');
+      const cold = !['confirmed', 'no-effort', 'effort-switch', 'effort-restore'].includes(mode);
+      assert.equal(opens.length, cold ? 2 : 1, 'cold rebuild exactly once on failed reattachment');
+      assert.equal(new Set(prompts.map(row => row.pid)).size, cold ? 2 : 1);
+      if (!preRejected) assert.equal(resumes[0].pid, prompts[0].pid);
+      if (effortMode) {
+        const firstPromptIdx = rows.findIndex(row => row.method === 'session/prompt');
+        const setIdx = rows.findIndex((row, idx) => idx > firstPromptIdx &&
+          row.method === 'session/set_config_option' && row.configId === 'thought_level' && row.pid === prompts[0].pid);
+        assert.ok(setIdx > firstPromptIdx && setIdx < rows.findIndex(row => row.method === 'session/resume'));
+      }
+      const guidance = 'For this turn, use only tools from MCP server ';
+      const firstText = prompts[0].prompt.map(part => part.text ?? '').join('');
+      const secondText = prompts[1].prompt.map(part => part.text ?? '').join('');
+      assert.equal(firstText.split(guidance).length, 2);
+      assert.equal(secondText.split(guidance).length, 2);
+      assert.match(secondText, /beta/);
+      if (cold) {
+        assert.match(secondText, /\[Historical user message\][\s\S]*alpha/);
+        assert.match(secondText, /\[Historical assistant message\][\s\S]*visible-one/);
+      } else {
+        assert.doesNotMatch(secondText, /alpha|visible-one|Historical assistant message/);
+      }
+    }, host.ctx, { trace: true, maxProcesses: 1 });
+  });
+}

@@ -93,7 +93,7 @@ test('replays projected file handles, tool history and checkpoint text without r
   });
   const replay = prompt.map(block => block.text).join('');
   for (const expected of [handle, '<summary>context</summary>', 'historical attachment; bytes not replayed',
-    'offloaded by DSH; bytes not included', 'Historical tool call "synthetic"', 'Historical tool result "call" — error']) {
+    'offloaded by host; bytes not included', 'Historical tool call "synthetic"', 'Historical tool result "call" — error']) {
     assert.ok(replay.includes(expected), expected);
   }
   assert.ok(!replay.includes('synthetic private reasoning'));
@@ -121,4 +121,78 @@ test('prefix reuse checks every input and trailing role without caching mutable 
   replay[3].role = 'user';
   first.content.push({ type: 'tool-call', id: 'bad' });
   assert.equal(prefixLength(replay, previous), 0);
+});
+
+test('prefix reuse accepts projected tool and developer history but checks every effective field', () => {
+  const history = [
+    { role: 'developer', content: [{ type: 'tool-addition', toolName: 'lookup' }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'lookup', arguments: '{"q":1}' }] },
+    { role: 'tool', toolCallId: 'c1', isError: false, content: [text('result'), text('tail')] },
+    user(text('question')),
+  ];
+  const previous = snapshot(history, 'answer');
+  const replay = [...history, { role: 'assistant', content: [text('answer')] }, user(text('next'))];
+  assert.equal(prefixLength(replay, previous), 5);
+  const next = snapshotPrepared(prepareHistory(replay, previous), 'next answer');
+  assert.equal(prefixLength([...replay, { role: 'assistant', content: [text('next answer')] }, user(text('third'))], next), 7);
+  assert.equal(prefixLength([...replay.slice(0, 5), { role: 'tool', toolCallId: 'c1', content: [text('new')] }, replay[5]], previous), 0);
+  assert.equal(prefixLength([replay[0], replay[1], replay[2], replay[3], { role: 'assistant', content: [text('different')] }, replay[5]], previous), 0);
+  assert.equal(snapshot([user({ type: 'tool-call', id: 'c1', name: 'lookup', arguments: '{}' })], 'answer'), undefined);
+  assert.equal(snapshot([user({ type: 'unknown' })], 'answer'), undefined);
+  assert.equal(snapshot([{ role: 'tool', content: [text('missing id')] }, user(text('x'))], 'answer'), undefined);
+  for (const change of [
+    rows => { rows[0].content[0].toolName = 'other'; },
+    rows => { rows[1].content[0].id = 'c2'; },
+    rows => { rows[1].content[0].arguments = '{"q":2}'; },
+    rows => { rows[2].toolCallId = 'c2'; },
+    rows => { rows[2].isError = true; },
+    rows => { rows[2].content[0].text = 'changed'; },
+    rows => { rows[2].content.reverse(); },
+    rows => { [rows[1], rows[2]] = [rows[2], rows[1]]; },
+  ]) {
+    const changed = structuredClone(replay);
+    change(changed);
+    assert.equal(prefixLength(changed, previous), 0);
+  }
+});
+
+test('leading context labels are neutral without weakening their role', async () => {
+  const labels = (await buildPrompt([
+    { role: 'system', content: [text('S')] }, { role: 'developer', content: [text('D')] }, user(text('x')),
+  ])).map(block => block.text).filter(Boolean).join('');
+  assert.match(labels, /\[system context\].*\[developer context\]/s);
+});
+
+test('prefix reuse skips hidden reasoning and metadata without weakening header or block checks', () => {
+  const history = [
+    { role: 'system', content: [{ type: 'reasoning', text: 'sys-r1' }] },
+    { role: 'user', content: [{ type: 'text', text: 'u1', providerMetadata: { tag: 'v1' } }] },
+    { role: 'assistant', content: [{ type: 'reasoning', text: 'r1' }, { type: 'text', text: 'a1', providerMetadata: { tag: 'v1' } }] },
+    { role: 'assistant', content: [{ type: 'thinking', text: 'only-thinking' }] },
+    user({ ...file, offloaded: false }),
+  ];
+  const previous = snapshot(history, 'answer');
+  const nextBase = [
+    { role: 'system', content: [{ type: 'thinking', text: 'sys-r2' }] },
+    { role: 'user', id: 'persisted', content: [{ type: 'text', text: 'u1', providerMetadata: { tag: 'v2' } }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'a1', providerMetadata: { tag: 'v2' } }] },
+    user(file),
+  ];
+  const replay = [...nextBase, { role: 'assistant', content: [{ type: 'reasoning', text: 'r-ans' }, text('answer')] }, user(text('next'))];
+  const prepared = prepareHistory(replay, previous);
+  assert.equal(prepared?.length, nextBase.length + 1);
+  assert.deepEqual(snapshotPrepared(prepared, 'next answer'), snapshot(replay, 'next answer'));
+  const inserted = structuredClone(replay);
+  inserted.splice(2, 0, { role: 'assistant', content: [{ type: 'thinking', text: 'added' }] });
+  assert.equal(prefixLength(inserted, previous), nextBase.length + 2);
+  for (const mutate of [
+    rows => { rows[0].content = []; },
+    rows => { rows[2].content.push({ type: 'unknown' }); },
+    rows => { rows[3].content[0].offloaded = true; },
+    rows => { rows.unshift({ role: 'assistant', content: [{ type: 'thinking', text: 'leading' }] }); },
+  ]) {
+    const changed = structuredClone(replay);
+    mutate(changed);
+    assert.equal(prefixLength(changed, previous), 0);
+  }
 });

@@ -245,13 +245,13 @@ function readBody(req) {
 }
 
 function send(res, status, payload, close = false) {
-  if (res.destroyed || res.writableEnded) return;
+  if (res.destroyed || res.writableEnded) return false;
   const headers = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
   if (status === 405) headers.allow = 'POST';
   if (close) headers.connection = 'close';
   if (payload === undefined) {
     res.writeHead(status, headers).end();
-    return;
+    return false;
   }
   const body = JSON.stringify(payload);
   const bytes = Buffer.byteLength(body);
@@ -260,16 +260,17 @@ function send(res, status, payload, close = false) {
       ? { result: failure('The host tool result exceeds the bridge limit.') }
       : error(-32603, 'Response exceeds the bridge limit');
     send(res, status, { jsonrpc: '2.0', id: payload.id, ...result }, close);
-    return;
+    return false;
   }
   res.writeHead(status, { ...headers, 'content-type': 'application/json', 'content-length': bytes });
   res.end(body);
+  return true;
 }
 
 /** One loopback MCP endpoint, dedicated to a single ACP process and session. */
 export async function createBridge(ctx, toolContext) {
   // Separate this in-memory catalog from names configured natively in agy.
-  const serverName = `dsh_${randomBytes(12).toString('hex')}`;
+  const serverName = `host_${randomBytes(12).toString('hex')}`;
   const path = `/mcp/${randomBytes(24).toString('hex')}`;
   const token = randomBytes(32).toString('hex');
   const expected = Buffer.from(token);
@@ -318,11 +319,35 @@ export async function createBridge(ctx, toolContext) {
     if (signal.aborted || tools.size === 0) return false;
     const wireTools = new Map([...tools].map(([name, tool]) => [`mcp_${serverName}_${name}`, tool]));
     const current = { request: { provider, sessionId, purpose, signal: options.signal }, context,
-      tools, wireTools, seen: new Map(), grantSequence: 0, acpSessionId, signal, revocation: new AbortController(), onAbort: () => {
+      tools, wireTools, seen: new Map(), grantSequence: 0, acpSessionId, adapterSignal, signal,
+      listed: false, withdrawn: false, revocation: new AbortController(), onAbort: () => {
         if (lease === current) unbind();
       } };
     lease = current;
     signal.addEventListener('abort', current.onAbort, { once: true });
+    return true;
+  }
+
+  function attach(acpSessionId, adapterSignal) {
+    const current = lease;
+    if (closing || (adapterSignal !== undefined && !(adapterSignal instanceof AbortSignal))) {
+      unbind();
+      return false;
+    }
+    if (!string(acpSessionId) || (acpSession && acpSession !== acpSessionId)) {
+      unbind();
+      throw new Error('Cannot rebind MCP bridge to another ACP session');
+    }
+    if (!current || current.acpSessionId !== undefined || current.adapterSignal !== adapterSignal || !live(current)) {
+      unbind();
+      return false;
+    }
+    acpSession = acpSessionId;
+    if (!listedTools(current).length || !live(current)) {
+      unbind();
+      return false;
+    }
+    current.acpSessionId = acpSessionId;
     return true;
   }
 
@@ -336,6 +361,7 @@ export async function createBridge(ctx, toolContext) {
     if (isDeclaredNow(registry, current.context, name, view, definitions)) return true;
     // An observed withdrawal never regains authority within this lease.
     current.tools.delete(name);
+    current.withdrawn = true;
     for (const pending of current.seen.values()) if (pending.tool.name === name) {
       pending.grant = undefined;
       pending.inflight?.abort();
@@ -495,6 +521,7 @@ export async function createBridge(ctx, toolContext) {
     }
     const { method, params } = message;
     let reply;
+    let listed = false;
     try {
       switch (method) {
         case 'initialize':
@@ -506,14 +533,22 @@ export async function createBridge(ctx, toolContext) {
           };
           break;
         case 'ping': reply = { result: {} }; break;
-        case 'tools/list': reply = { result: { tools: listedTools(current) } }; break;
+        case 'tools/list': {
+          const tools = listedTools(current);
+          listed = tools.length > 0;
+          reply = { result: { tools } };
+          break;
+        }
         case 'tools/call': reply = await call(current, grantSequence, params, requestSignal); break;
         default: reply = error(-32601, 'Method not found');
       }
     } catch {
       reply = method === 'tools/call' ? { result: failure() } : error(-32603, 'Host bridge failed');
     }
-    if (!requestSignal.aborted) send(res, 200, { jsonrpc: '2.0', id, ...reply });
+    if (!requestSignal.aborted) {
+      const delivered = send(res, 200, { jsonrpc: '2.0', id, ...reply });
+      if (listed && delivered && live(current) && !current.withdrawn) current.listed = true;
+    }
   }
 
   const http = createServer({ maxHeaderSize: 16 * 1024, headersTimeout: 5_000, requestTimeout: 10_000,
@@ -548,5 +583,12 @@ export async function createBridge(ctx, toolContext) {
   }
   const server = Object.freeze({ type: 'http', name: serverName, url: origin + path,
     headers: Object.freeze([Object.freeze({ name: TOKEN, value: token })]) });
-  return { server, bind, unbind, close, observe, permission };
+  return { server, bind, attach, unbind, close, observe, permission,
+    get settled() {
+      const current = lease;
+      return !!current?.acpSessionId && !closing && live(current) && !current.withdrawn &&
+        [...current.seen.values()].every(pending => pending.finished && !pending.grant && !pending.inflight);
+    },
+    get listed() { return !!(!closing && live(lease) && !lease.withdrawn && lease.listed); },
+  };
 }

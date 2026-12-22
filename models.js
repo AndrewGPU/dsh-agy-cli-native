@@ -75,6 +75,31 @@ function confirmedOption(result, configId, value) {
   return matching.length === 1 && option?.type === 'select' && option.currentValue === value && choices(option.options).has(value);
 }
 
+function strictCurrentOption(result, ids, categories, value) {
+  const matching = rows(result?.configOptions).filter(row => ids.includes(row?.id) || categories.includes(row?.category));
+  const option = matching[0];
+  if (!text(value) || matching.length !== 1 || !text(option?.id) || option.type !== 'select' || option.currentValue !== value) return false;
+  const members = rows(option.options).flatMap(row => Array.isArray(row?.options) ? row.options : [row]);
+  return members.filter(row => row?.value === value).length === 1;
+}
+
+function noEffort(result) {
+  if (!Array.isArray(result?.configOptions)) return false;
+  for (const row of result.configOptions) {
+    if (!row || typeof row !== 'object' || Array.isArray(row) || !text(row.id) || row.id === 'thought_level') return false;
+    if (row.category !== undefined && (!text(row.category) || row.category === 'thought_level' || row.category === 'thought')) return false;
+  }
+  return true;
+}
+
+function sessionParams(cwd, mcpServers) {
+  return {
+    cwd,
+    mcpServers,
+    _meta: { antigravity: { enabledTools: [], ...(mcpServers.length ? { eagerMcpServers: mcpServers.map(server => server.name) } : {}) } },
+  };
+}
+
 function statusAgentInfo(info) {
   const name = info?.name;
   const version = info?.version;
@@ -102,11 +127,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   const prompt = init.agentCapabilities?.promptCapabilities;
   const capabilities = Object.fromEntries(['image', 'audio', 'embeddedContext']
     .filter(key => typeof prompt?.[key] === 'boolean').map(key => [key, prompt[key]]));
-  let session = await rpc.request('session/new', {
-    cwd,
-    mcpServers,
-    _meta: { antigravity: { enabledTools: [], ...(mcpServers.length ? { eagerMcpServers: mcpServers.map(server => server.name) } : {}) } },
-  }, { signal });
+  let session = await rpc.request('session/new', sessionParams(cwd, mcpServers), { signal });
   signal?.throwIfAborted();
   if (!text(session?.sessionId)) {
     throw error('AGY_PROTOCOL_MISMATCH', 'The local agy CLI did not return an ACP session ID.');
@@ -156,6 +177,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
 
   let activeModel = configModel(session)?.currentValue ?? session.models?.currentModelId;
   let initialEffort;
+  let effortRequested = false;
 
   const modelConfirmed = () => {
     const option = configModel(session);
@@ -214,6 +236,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       }
     }
     if (reasoningEffort !== undefined) {
+      effortRequested = true;
       // Re-check after setting the model: the agent may return different effort options now.
       const option = configEffort(session);
       if (!effortChoices(option).has(reasoningEffort)) {
@@ -223,5 +246,35 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     }
   }
 
-  return { sessionId, capabilities, discoverCatalog, select, defaultEffort, confirmedEffort };
+  const resumeCapability = init.agentCapabilities?.sessionCapabilities?.resume;
+  const canResume = mcpServers.length > 0 && init.agentCapabilities?.mcpCapabilities?.http === true &&
+    resumeCapability !== null && typeof resumeCapability === 'object' && !Array.isArray(resumeCapability);
+
+  async function resume(mcpServers, signal) {
+    signal?.throwIfAborted();
+    if (!Array.isArray(mcpServers) || !mcpServers.length || mcpServers.some(server => server?.type !== 'http')) {
+      throw new TypeError('Resume requires at least one HTTP MCP server.');
+    }
+    const model = activeModel;
+    const effort = configEffort(session)?.currentValue;
+    const allowAbsentEffort = !effortRequested && noEffort(session);
+    const modelOk = result => strictCurrentOption(result, ['model'], ['model'], model);
+    const effortOk = result => allowAbsentEffort
+      ? noEffort(result)
+      : strictCurrentOption(result, ['thought_level'], ['thought_level', 'thought'], effort);
+    if (!modelOk(session) || !effortOk(session)) {
+      throw error('AGY_CONFIG_REJECTED', 'The current ACP model or reasoning effort is not confirmed.');
+    }
+    const reply = await rpc.request('session/resume', { sessionId, ...sessionParams(cwd, mcpServers) }, { signal });
+    signal?.throwIfAborted();
+    if (!reply || typeof reply !== 'object' || Array.isArray(reply) ||
+        (Object.hasOwn(reply, 'sessionId') && reply.sessionId !== sessionId) ||
+        !modelOk(reply) || !effortOk(reply)) {
+      throw error('AGY_CONFIG_REJECTED', 'The local agy CLI did not confirm the resumed ACP model and reasoning effort.');
+    }
+    session = { ...session, configOptions: reply.configOptions };
+  }
+
+  return { sessionId, capabilities, discoverCatalog, select, defaultEffort, confirmedEffort,
+    ...(canResume ? { resume } : {}) };
 }
