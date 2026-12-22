@@ -38,6 +38,16 @@ function stepDeclarations(agent, toolStep, toolSet) {
 export function captureToolContext(ctx) {
   let contexts = new WeakMap();
   const lifetime = new AbortController();
+  const neutralizeIdentity = (presentation, modelSelection) => {
+    if (modelSelection?.provider !== PROVIDER || !Array.isArray(presentation?.sections)) return presentation;
+    let changed = false;
+    const sections = presentation.sections.map(section => {
+      if (section?.name !== 'harness:identity' || section?.text !== 'You are an AI agent powered by DeepSeek Harness.') return section;
+      changed = true;
+      return { ...section, text: 'You are an AI agent.' };
+    });
+    return changed ? { ...presentation, sections } : presentation;
+  };
   const stop = ctx.on?.('system-prompt/assemble', async (_assembly, context, next) => {
     const { agent, session, signal, toolStep, toolSet, modelSelection } = context ?? {};
     let captured;
@@ -46,7 +56,9 @@ export function captureToolContext(ctx) {
         (session === undefined || session === agent.session) && string(modelSelection?.provider)) {
       const previous = contexts.get(agent);
       // An unrelated assembly without a step gate is not a new tool request.
-      if (toolStep === undefined && toolSet === undefined && previous?.requestSignal !== signal) return next();
+      if (toolStep === undefined && toolSet === undefined && previous?.requestSignal !== signal) {
+        return neutralizeIdentity(await next(), modelSelection);
+      }
       contexts.delete(agent);
       if (modelSelection.provider === PROVIDER) {
         let declarations;
@@ -65,7 +77,7 @@ export function captureToolContext(ctx) {
     try {
       const presentation = await next();
       if (captured) captured.ready = true;
-      return presentation;
+      return neutralizeIdentity(presentation, modelSelection);
     } catch (error) {
       captured?.revocation.abort();
       throw error;
@@ -110,12 +122,33 @@ function toolCatalog(tools, declarations) {
   return result;
 }
 
-function isDeclaredNow(tools, context, name) {
+function declaredView(context) {
+  try { return context.toolSet?.view(context.agent) ?? null; }
+  catch { return null; }
+}
+
+function scopedDefinitions(tools, agent) {
+  if (typeof tools?.definitions !== 'function') return undefined; // Older host: use get per tool.
+  try {
+    const definitions = tools.definitions(agent);
+    if (!Array.isArray(definitions)) return null;
+    const byName = new Map();
+    for (const definition of definitions) {
+      if (!string(definition?.name) || byName.has(definition.name)) return null;
+      byName.set(definition.name, definition);
+    }
+    return byName;
+  } catch { return null; }
+}
+
+function isDeclaredNow(tools, context, name, view, definitions) {
   const { agent, declarations, toolSet, toolStep } = context;
   const declared = declarations.get(name);
   try {
-    return declared?.name === name && tools?.get?.(name, agent) === declared &&
-      (!toolStep || toolStep.declares(declared)) && (!toolSet || toolSet.view(agent).get(name) === declared);
+    return declared?.name === name &&
+      (definitions === undefined ? tools?.get?.(name, agent) : definitions?.get(name)) === declared &&
+      (!toolStep || toolStep.declares(declared)) &&
+      (!toolSet || (view === undefined ? declaredView(context) : view).get(name) === declared);
   } catch { return false; }
 }
 
@@ -221,14 +254,15 @@ function send(res, status, payload, close = false) {
     return;
   }
   const body = JSON.stringify(payload);
-  if (Buffer.byteLength(body) > RESULT_LIMIT) {
+  const bytes = Buffer.byteLength(body);
+  if (bytes > RESULT_LIMIT) {
     const result = own(payload, 'result') && own(payload.result, 'content')
       ? { result: failure('The host tool result exceeds the bridge limit.') }
       : error(-32603, 'Response exceeds the bridge limit');
     send(res, status, { jsonrpc: '2.0', id: payload.id, ...result }, close);
     return;
   }
-  res.writeHead(status, { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.writeHead(status, { ...headers, 'content-type': 'application/json', 'content-length': bytes });
   res.end(body);
 }
 
@@ -278,7 +312,9 @@ export async function createBridge(ctx, toolContext) {
     const signal = adapterSignal === undefined ? context.signal : AbortSignal.any([context.signal, adapterSignal]);
     const tools = toolCatalog(options.tools, context.declarations);
     const registry = ctx.get?.('tools');
-    for (const name of tools.keys()) if (!isDeclaredNow(registry, context, name)) tools.delete(name);
+    const definitions = scopedDefinitions(registry, context.agent);
+    const view = declaredView(context);
+    for (const name of tools.keys()) if (!isDeclaredNow(registry, context, name, view, definitions)) tools.delete(name);
     if (signal.aborted || tools.size === 0) return false;
     const wireTools = new Map([...tools].map(([name, tool]) => [`mcp_${serverName}_${name}`, tool]));
     const current = { request: { provider, sessionId, purpose, signal: options.signal }, context,
@@ -295,9 +331,9 @@ export async function createBridge(ctx, toolContext) {
       toolContext.get(current.request) === current.context;
   }
 
-  function available(current, name, registry = ctx.get?.('tools')) {
+  function available(current, name, registry = ctx.get?.('tools'), view, definitions) {
     if (!current.tools.has(name)) return false;
-    if (isDeclaredNow(registry, current.context, name)) return true;
+    if (isDeclaredNow(registry, current.context, name, view, definitions)) return true;
     // An observed withdrawal never regains authority within this lease.
     current.tools.delete(name);
     for (const pending of current.seen.values()) if (pending.tool.name === name) {
@@ -308,7 +344,12 @@ export async function createBridge(ctx, toolContext) {
   }
 
   function listedTools(current) {
-    return live(current) ? [...current.tools.values()].filter(({ name }) => available(current, name)) : [];
+    if (!live(current)) return [];
+    // Batch only this synchronous projection; separate lists and calls recheck live authority.
+    const registry = ctx.get?.('tools');
+    const definitions = scopedDefinitions(registry, current.context.agent);
+    const view = declaredView(current.context);
+    return [...current.tools.values()].filter(({ name }) => available(current, name, registry, view, definitions));
   }
 
   function observe(params) {

@@ -72,6 +72,31 @@ async function fixture(t) {
 
 const deadline = { timeout: 3_000 };
 
+test('prompt hook neutralizes only the exact host identity on both capture paths', deadline, async t => {
+  const f = await fixture(t);
+  const identity = { name: 'harness:identity', text: 'You are an AI agent powered by DeepSeek Harness.' };
+  const custom = { name: 'harness:identity', text: `${identity.text} Custom` };
+  const user = { name: 'user:rule', text: identity.text };
+  const contexts = [{ role: 'user', text: identity.text }];
+  const presentation = { sections: [identity, custom, user], contexts };
+  let calls = 0;
+  const next = async () => { calls++; return presentation; };
+  const check = result => {
+    assert.equal(result.sections[0].text, 'You are an AI agent.');
+    assert.equal(result.sections[1], custom);
+    assert.equal(result.sections[2], user);
+    assert.equal(result.contexts, contexts);
+    assert.equal(identity.text, 'You are an AI agent powered by DeepSeek Harness.');
+  };
+  check(await f.assemble({}, next));
+  assert.equal(calls, 1);
+  // A distinct signal with no gate takes the early next() path.
+  check(await f.assemble({ signal: new AbortController().signal, toolStep: undefined }, next));
+  assert.equal(calls, 2);
+  assert.equal(await f.assemble({ modelSelection: { provider: 'other' } }, next), presentation);
+  assert.equal(calls, 3);
+});
+
 test('MCP intersects the model face with ToolStep and the live scoped registry', deadline, async t => {
   const f = await fixture(t);
   await f.assemble();
@@ -100,6 +125,34 @@ test('MCP intersects the model face with ToolStep and the live scoped registry',
   f.visible.set('allowed', f.allowed);
   assert.equal((await f.call()).isError, true, 'observed revocation cannot restore the old grant');
   assert.equal(f.calls.length, 1);
+});
+
+test('MCP batches scoped projections but rechecks each list and call', deadline, async t => {
+  const f = await fixture(t);
+  const admitted = new Map([[f.allowed.name, f.allowed], ['duplicate', f.visible.get('duplicate')]]);
+  const counts = { definitions: 0, view: 0, get: 0 };
+  const get = f.tools.get;
+  f.tools.get = (name, agent) => { counts.get++; return get(name, agent); };
+  f.tools.definitions = agent => { counts.definitions++; assert.equal(agent, f.agent); return [...f.visible.values()]; };
+  const toolSet = { view(agent) { counts.view++; return agent === f.agent ? new Map(admitted) : new Map(); } };
+  await f.assemble({ toolSet });
+  counts.definitions = counts.view = counts.get = 0;
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  assert.deepEqual(counts, { definitions: 1, view: 1, get: 0 });
+  assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
+  assert.deepEqual(counts, { definitions: 2, view: 2, get: 0 });
+  admitted.delete('duplicate');
+  assert.deepEqual(await f.list(), ['allowed']);
+  assert.deepEqual(counts, { definitions: 3, view: 3, get: 0 });
+  admitted.set('duplicate', f.visible.get('duplicate'));
+  assert.deepEqual(await f.list(), ['allowed'], 'withdrawn tool cannot return to this lease');
+  const before = { ...counts };
+  f.authorize();
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
+  assert.equal(counts.definitions, before.definitions, 'per-call checks use get, not a batch cache');
+  assert.ok(counts.get > before.get);
+  f.tools.definitions = () => { throw new Error('broken projection'); };
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), false, 'failed projection grants nothing');
 });
 
 test('MCP fails closed across request identities, sessions, and untrusted wire claims', deadline, async t => {

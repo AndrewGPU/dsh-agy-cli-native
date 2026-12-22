@@ -131,6 +131,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   let cache;
   let loading;
   let disposed;
+  let warm; // At most one unbound, uninitialized CLI; never a session or bridge.
 
   function checkLive(signal) {
     ensureRunning(signal);
@@ -151,10 +152,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     currentConfig = { backend, idleTimeoutMs, catalogTtlMs, maxProcesses: Math.min(MAX_PROCESSES, maxProcesses) };
     if (changed) {
       invalidateCatalog();
+      void discardWarm()?.catch(() => {});
       for (const entry of parked.values()) closeSoon(entry);
     } else if (!catalogTtlMs) cache = undefined;
     if (previous?.idleTimeoutMs !== idleTimeoutMs) {
       for (const entry of parked.values()) armIdleTimer(entry);
+      if (warm?.entry?.parkedAt) armIdleTimer(warm.entry);
     }
     trimPool();
     return currentConfig;
@@ -176,9 +179,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     if (entry.closing) return entry.closing;
     clearTimeout(entry.timer);
     if (parked.get(entry.key) === entry) parked.delete(entry.key);
+    if (warm?.entry === entry) warm = undefined;
     entry.closing = Promise.resolve().then(async () => {
       try {
         await entry.spawn.catch(() => {});
+        await entry.bridgeTask?.catch(() => {});
         try { unbind(entry); }
         finally {
           await Promise.allSettled([
@@ -202,15 +207,70 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
   function closeSoon(entry) { void close(entry).catch(() => {}); }
 
+  function discardWarm() {
+    const slot = warm;
+    warm = undefined;
+    return slot?.promise.then(() => close(slot.entry), () => slot.entry && close(slot.entry));
+  }
+
+  function startWarm(backend) {
+    if (warm || disposed || backend !== currentConfig.backend || entries.size >= currentConfig.maxProcesses) return;
+    const slot = { backend };
+    warm = slot;
+    // This only spawns a fresh process. No ACP request, bridge, or session exists yet.
+    slot.promise = newEntry(undefined, backend, new AbortController().signal).then(async entry => {
+      slot.entry = entry;
+      await entry.spawn;
+      if (slot.claimed) return entry;
+      if (warm !== slot) { closeSoon(entry); return entry; }
+      entry.parkedAt = Date.now();
+      armIdleTimer(entry);
+      return entry;
+    });
+    void slot.promise.catch(() => {
+      if (warm === slot) warm = undefined;
+      if (slot.entry) closeSoon(slot.entry);
+    });
+  }
+
+  async function takeWarm(key, backend, signal, tools) {
+    const slot = warm;
+    if (!slot || slot.backend !== backend) return;
+    warm = undefined; // One claimant, even while spawn is still pending.
+    slot.claimed = true;
+    let entry;
+    let taken = false;
+    try {
+      entry = await slot.promise;
+      checkLive(signal);
+      if (entry.closing || entry.rpc?.closed ||
+          (entry.parkedAt && Date.now() - entry.parkedAt >= currentConfig.idleTimeoutMs)) return;
+      clearTimeout(entry.timer);
+      entry.key = key;
+      if (tools.length) {
+        entry.bridgeTask = createBridge(ctx, toolContext);
+        entry.bridge = await entry.bridgeTask;
+      }
+      checkLive(signal);
+      taken = true;
+      return entry;
+    } catch {
+      // A failed warm process never fails an otherwise valid request.
+    } finally {
+      if (entry && !taken) closeSoon(entry);
+    }
+  }
+
   async function newEntry(key, backend, signal, { tools = [], catalog } = {}) {
     // Count catalog and closing entries too. A concurrent config change may
     // reduce the limit while this call is waiting for an occupied slot.
     while (entries.size >= currentConfig.maxProcesses) {
       checkLive(signal);
+      const unused = discardWarm();
       const idle = parked.values().next().value;
       const closing = [...entries].find(entry => entry.closing)?.closing;
-      if (!closing && !idle) throw failure('AGY_POOL_BUSY');
-      await waitFor(closing ?? close(idle), signal);
+      if (!unused && !closing && !idle) throw failure('AGY_POOL_BUSY');
+      await waitFor(unused ?? closing ?? close(idle), signal);
     }
     checkLive(signal);
     const entry = { key, backend, controller: new AbortController() };
@@ -252,6 +312,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   function trimPool() {
     let excess = [...entries].filter(entry => !entry.closing).length - currentConfig.maxProcesses;
     // Active turns can finish using the snapshot they started with.
+    if (excess > 0 && warm) { void discardWarm()?.catch(() => {}); excess--; }
     for (const entry of parked.values()) {
       if (excess-- <= 0) break;
       closeSoon(entry);
@@ -358,6 +419,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     let terminal;
     let streamError;
     let offInbox;
+    let done = false;
+    let steering = false;
+    let toolActivity = false;
+    let hasVisibleText = false;
+    let wake;
+    const observedSteers = new Set();
+    const notify = () => wake?.();
     const release = () => { if (activeKeys.get(key) === signal) activeKeys.delete(key); };
     const onAbort = () => {
       try { offInbox?.(); } catch { /* advisory subscription */ }
@@ -387,6 +455,19 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const settings = structuredClone({ model: options.model, effort: options.reasoningEffort,
         tools: options.tools ?? [], toolHistory: options.toolHistory });
       const request = context && { context, options: { ...options, tools: settings.tools } };
+      // Listen before session setup and attachment preparation: a user may
+      // queue a next step while those asynchronous operations are in flight.
+      // Only identities observed during this turn qualify; messages for
+      // another agent must never shorten this prompt.
+      const agent = key === undefined ? undefined : context?.agent ?? ctx.get?.('agents')?.get?.(key);
+      if (agent && agent.session?.id === key && Array.isArray(agent.inbox?.nextStep) && typeof ctx.on === 'function') {
+        offInbox = ctx.on('agent/inbox/inserted', ({ agent: owner, message } = {}) => {
+          if (owner !== agent || message?.source?.kind !== 'user' ||
+              !agent.inbox.nextStep.includes(message) || toolActivity || done || steering || signal.aborted) return;
+          observedSteers.add(message);
+          notify();
+        });
+      }
       let skip = 0;
       let preparedHistory;
       let updateEffort = false;
@@ -412,7 +493,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           entry = undefined;
         }
       }
-      if (!entry) entry = await newEntry(key, backend, signal, settings);
+      if (!entry) entry = await takeWarm(key, backend, signal, settings.tools) ?? await newEntry(key, backend, signal, settings);
       let scoped = AbortSignal.any([signal, entry.controller.signal]);
       if (updateEffort) {
         try {
@@ -451,35 +532,19 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
       const queue = [];
       const visible = [];
-      let wake;
       let response;
-      let done = false;
-      let steering = false;
-      let toolActivity = false;
-      let hasVisibleText = false;
-      let pendingSteer;
       const promptController = new AbortController();
       let size = 0;
       let chunks = 0;
-      const notify = () => wake?.();
       // A host next-step message stays in the inbox. Once visible text has
       // reached the host, end this ACP prompt only before any tool activity;
       // the host's next step consumes the message after a normal finish.
-      const agent = key === undefined ? undefined : context?.agent ?? ctx.get?.('agents')?.get?.(key);
-      if (agent && agent.session?.id === key && Array.isArray(agent.inbox?.nextStep) && typeof ctx.on === 'function') {
-        offInbox = ctx.on('agent/inbox/inserted', ({ agent: owner, message } = {}) => {
-          if (owner !== agent || message?.source?.kind !== 'user' ||
-              !agent.inbox.nextStep.includes(message) || toolActivity || done || steering || scoped.aborted) return;
-          pendingSteer = message;
-          notify();
-        });
-      }
       const onUpdate = params => {
         if (scoped.aborted || steering || streamError || done || params?.sessionId !== sessionId) return;
         const update = params.update;
         if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
           toolActivity = true;
-          pendingSteer = undefined;
+          observedSteers.clear();
           let observed = false;
           try { observed = entry.bridge?.observe(params) === true; }
           catch { /* An unrecognized update is denied below. */ }
@@ -519,8 +584,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           done = true;
           notify();
         });
-      const canSteer = () => !done && !toolActivity && !steering && hasVisibleText && pendingSteer &&
-        agent?.inbox?.nextStep?.includes(pendingSteer);
+      if (key !== undefined && entry.bridge) startWarm(backend);
+      const canSteer = () => !done && !toolActivity && !steering && hasVisibleText && !scoped.aborted &&
+        observedSteers.size > 0 && agent?.inbox?.nextStep?.some(message =>
+          observedSteers.has(message) && message?.source?.kind === 'user');
       const maybeSteer = async () => {
         if (!canSteer()) return false;
         // Revoke DSH tool authority before yielding another chunk. An ACP tool
@@ -665,7 +732,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       if (!disposed) {
         disposed = Promise.resolve().then(async () => {
           invalidateCatalog();
+          const unused = discardWarm();
           await Promise.allSettled([
+            unused,
             ...[...entries].map(close),
             Promise.resolve().then(() => toolContext.dispose()),
           ]);

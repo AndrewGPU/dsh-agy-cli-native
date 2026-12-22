@@ -87,6 +87,7 @@ async function withPeer(handler, run, ctx = {}, { trace = false, ...config } = {
     await writeFile(executable, `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
 ${trace ? "import { appendFileSync } from 'node:fs';" : ''}
+${trace === 'spawn' ? `appendFileSync(${JSON.stringify(tracePath)}, JSON.stringify({ pid: process.pid, method: 'spawn' }) + '\\n');` : ''}
 const memo = {};
 let model = 'fake-fast';
 let effort = 'low';
@@ -250,6 +251,65 @@ test('host next-step input during thinking ends after visible text without consu
     assert.equal(controller.signal.aborted, false, 'an adapter steer must not abort the host turn');
     assert.equal(listeners.has('agent/inbox/inserted'), false);
   }, ctx);
+});
+
+function steerHost() {
+  const listeners = new Map();
+  const agent = { session: { id: 'test-session' }, inbox: { nextStep: [], nextTurn: [] } };
+  const ctx = {
+    get: name => name === 'agents' ? { get: id => id === agent.session.id ? agent : undefined } : undefined,
+    on(event, listener) { listeners.set(event, listener); return () => listeners.delete(event); },
+  };
+  const insert = message => listeners.get('agent/inbox/inserted')?.({ agent, message });
+  return { agent, listeners, ctx, insert };
+}
+
+test('preparation-period promotion survives newer next-step retraction', fakeCliTest, async () => {
+  const { agent, listeners, ctx, insert } = steerHost();
+  await withPeer(`if (method === 'session/new') {
+    setTimeout(() => respond({ sessionId, configOptions: config() }), 80); continue;
+  }
+  if (method === 'session/prompt') {
+    chunk('message', 'visible');
+    setTimeout(() => respond({ stopReason: 'end_turn' }), 500);
+  }`, async ({ stream, transcript }) => {
+    const active = stream('first');
+    const first = { id: 'promoted', source: { kind: 'user' } };
+    agent.inbox.nextTurn.push(first);
+    const started = active.next();
+    assert.ok(listeners.has('agent/inbox/inserted'));
+    const second = { id: 'withdrawn', source: { kind: 'user' } };
+    agent.inbox.nextTurn.pop();
+    agent.inbox.nextStep.push(first); insert(first);
+    agent.inbox.nextStep.push(second); insert(second);
+    agent.inbox.nextStep.pop();
+    assert.equal((await started).value.type, 'block-start');
+    assert.equal((await active.next()).value.text, 'visible');
+    assert.equal((await collect(active)).at(-1).type, 'finish');
+    assert.ok((await transcript()).some(row => row.method === 'session/cancel'));
+    assert.deepEqual(agent.inbox.nextStep, [first]);
+  }, ctx, { trace: true });
+});
+
+test('withdrawn next-steps do not steer or consume host queue', fakeCliTest, async () => {
+  const { agent, ctx, insert } = steerHost();
+  const old = { id: 'old', source: { kind: 'user' } };
+  agent.inbox.nextStep.push(old);
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', 'visible');
+    setTimeout(() => respond({ stopReason: 'end_turn' }), 80);
+  }`, async ({ stream, transcript }) => {
+    const active = stream('first');
+    await active.next(); await active.next();
+    const message = { id: 'withdrawn', source: { kind: 'user' } };
+    agent.inbox.nextStep.push(message); insert(message);
+    agent.inbox.nextStep.pop();
+    agent.inbox.nextTurn.push(message);
+    assert.equal((await collect(active)).at(-1).type, 'finish');
+    assert.equal((await transcript()).some(row => row.method === 'session/cancel'), false);
+    assert.deepEqual(agent.inbox.nextStep, [old]);
+    assert.deepEqual(agent.inbox.nextTurn, [message]);
+  }, ctx, { trace: true });
 });
 
 test('declared but inactive MCP tools do not block a host next-step steer', fakeCliTest, async () => {
@@ -888,4 +948,56 @@ test('conversation model and effort changes cannot overwrite or publish a catalo
     assert.equal((await adapter.resolveModel(provider, 'm2')).reasoning, undefined);
     assert.deepEqual(events, []);
   }, ctx);
+});
+
+test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliTest, async () => {
+  for (const maxProcesses of [2, 1]) {
+    let assemble;
+    const agent = { session: { id: 'test-session' } };
+    const tool = { name: 'eligible', description: 'fixture', parameters: { type: 'object' } };
+    const toolStep = { agent, declarations: [tool], declares: definition => definition === tool };
+    const services = { agents: { get: id => id === agent.session.id ? agent : undefined },
+      tools: { get: (name, owner) => name === tool.name && owner === agent ? tool : undefined } };
+    const ctx = { on(event, callback) { if (event === 'system-prompt/assemble') assemble = callback; return () => {}; },
+      get: name => services[name] };
+    await withPeer(`if (method === 'initialize') {
+      respond({ protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } });
+      continue;
+    }
+    if (method === 'session/prompt') {
+      const hasTools = params.prompt[0]?.text?.startsWith('For this turn, use only tools');
+      setTimeout(() => {
+        chunk('message', String(process.pid));
+        respond({ stopReason: 'end_turn' });
+      }, hasTools ? 200 : 0);
+      continue;
+    }`, async ({ stream, transcript }) => {
+      const signal = new AbortController().signal;
+      await assemble({}, { agent, session: agent.session, signal, modelSelection: { provider }, toolStep }, async () => ({}));
+      const first = await collect(stream('tool', { signal, tools: [tool] }));
+      const firstPid = Number(first.find(event => event.type === 'text-delta').text);
+      const before = await transcript();
+      const spawned = before.filter(row => row.method === 'spawn');
+      assert.equal(spawned.length, maxProcesses, 'only a spare slot may launch the warm process');
+      assert.equal(spawned[0].pid, firstPid);
+      assert.equal(before.filter(row => row.method === 'initialize').length, 1,
+        'a warm process must not initialize before a request claims it');
+      assert.equal(before.filter(row => row.method === 'session/new').length, 1,
+        'a warm process must not open a session before a request claims it');
+      const second = await collect(stream('plain', { tools: [] }));
+      const secondPid = Number(second.find(event => event.type === 'text-delta').text);
+      assert.notEqual(secondPid, firstPid, 'the tool bridge and ACP session must not carry to the next request');
+      const rows = await transcript();
+      const sessions = rows.filter(row => row.method === 'session/new');
+      assert.equal(rows.filter(row => row.method === 'initialize').length, 2,
+        'the claimed warm CLI must not initialize twice');
+      assert.deepEqual(sessions.map(row => row.mcpCount), [1, 0]);
+      assert.equal(new Set(sessions.map(row => row.pid)).size, 2);
+      const launched = rows.filter(row => row.method === 'spawn');
+      assert.equal(launched.length, 2, 'the second request uses the spare or starts its own CLI');
+      assert.equal(launched[1].pid, secondPid);
+      if (maxProcesses === 2) assert.equal(spawned[1].pid, secondPid,
+        'the second request must claim the already started process');
+    }, ctx, { trace: 'spawn', maxProcesses });
+  }
 });
