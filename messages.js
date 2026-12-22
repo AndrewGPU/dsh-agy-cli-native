@@ -69,6 +69,36 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
   };
 }
 
+// Hidden thought does not separate assistant text; other blocks do. Keep the
+// original array unless there is valid text to coalesce.
+function normalizeAssistantContent(role, content) {
+  if (role !== 'assistant' || content.length < 2) return content;
+  let previousText = false;
+  let merge = false;
+  for (const block of content) {
+    if (block?.type === 'text') {
+      if (typeof block.text !== 'string') return content; // The callers reject it.
+      if (previousText) merge = true;
+      previousText = true;
+    } else if (block?.type !== 'reasoning' && block?.type !== 'thinking') {
+      previousText = false;
+    }
+  }
+  if (!merge) return content;
+  const normalized = [];
+  const parts = [];
+  for (const block of content) {
+    if (block?.type === 'text') parts.push(block.text);
+    else if (block?.type !== 'reasoning' && block?.type !== 'thinking') {
+      if (parts.length) normalized.push(text(parts.join('')));
+      parts.length = 0;
+      normalized.push(block);
+    }
+  }
+  if (parts.length) normalized.push(text(parts.join('')));
+  return normalized;
+}
+
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, { attachments, capabilities, signal } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
@@ -85,23 +115,24 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
       throw new TypeError('Unsupported DSH message format.');
     }
     const parts = [];
+    let label = '';
     switch (role) {
       case 'system': case 'developer':
-        if (content.length) parts.push(text(leading ? `[${role} context]\n` : `[Historical ${role} message — context only]\n`));
+        if (content.length) label = leading ? `[${role} context]\n` : `[Historical ${role} message — context only]\n`;
         break;
       case 'user':
-        if (!plain) parts.push(text(index === current ? '[Current user message]\n' : '[Historical user message]\n'));
+        if (!plain) label = index === current ? '[Current user]\n' : '[Past user]\n';
         break;
       case 'assistant':
         // Add the replay header later, so reasoning-only messages leave no replay trace.
         break;
       case 'tool':
         if (typeof toolCallId !== 'string' || !toolCallId) throw new TypeError('Invalid DSH tool result.');
-        parts.push(text(`[Historical tool result ${JSON.stringify(toolCallId)}${isError === true ? ' — error' : ''}; context only]\n`));
+        label = `[Historical tool result ${JSON.stringify(toolCallId)}${isError === true ? ' — error' : ''}; context only]\n`;
         break;
     }
     if (role !== 'system' && role !== 'developer') leading = false;
-    for (const block of content) {
+    for (const block of normalizeAssistantContent(role, content)) {
       switch (block?.type) {
         case 'text':
           if (typeof block.text !== 'string') throw new TypeError('Invalid DSH text block.');
@@ -126,9 +157,12 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
           throw new TypeError('Unsupported DSH content block.');
       }
     }
-    if (parts.length) {
-      if (prompt.length) prompt.push(text('\n\n'));
-      if (role === 'assistant') prompt.push(text('[Historical assistant message]\n'));
+    if (parts.length || label) {
+      const prefix = (prompt.length ? '\n\n' : '') + (role === 'assistant' ? '[Past assistant]\n' : label);
+      if (prefix) {
+        if (parts[0]?.type === 'text') parts[0] = text(prefix + parts[0].text);
+        else prompt.push(text(prefix));
+      }
       prompt.push(...parts);
     }
   }
@@ -143,7 +177,7 @@ function updateInputHash(hash, message, leading) {
   if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) return false;
   if (role === 'tool' && (typeof toolCallId !== 'string' || !toolCallId)) return false;
   const visible = [];
-  for (const block of content) {
+  for (const block of normalizeAssistantContent(role, content)) {
     switch (block?.type) {
       case 'text':
         if (typeof block.text !== 'string') return false;

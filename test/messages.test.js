@@ -99,6 +99,29 @@ test('replays projected file handles, tool history and checkpoint text without r
   assert.ok(!replay.includes('synthetic private reasoning'));
 });
 
+test('cold replay coalesces only message prefixes, preserving text and image boundaries', async () => {
+  const messages = [
+    user(text('u1'), text('u2')),
+    { role: 'assistant', content: [text('a1')] },
+    { role: 'assistant', content: [{ type: 'thinking', text: 'hidden' }] },
+    user(image, text('caption')),
+    { role: 'assistant', content: [image, text('a2')] },
+    user(),
+  ];
+  assert.deepEqual(await buildPrompt(messages), [
+    text('[Past user]\nu1'), text('u2'), text('\n\n[Past assistant]\na1'),
+    text('\n\n[Past user]\n[image (3 bytes): historical attachment; bytes not replayed]'), text('caption'),
+    text('\n\n[Past assistant]\n[image (3 bytes): historical attachment; bytes not replayed]'), text('a2'),
+    text('\n\n[Current user]\n'),
+  ]);
+  assert.deepEqual(messages[0].content, [text('u1'), text('u2')]);
+  assert.deepEqual(await buildPrompt([user(text('solo'))]), [text('solo')]);
+  assert.deepEqual(await buildPrompt([user(text('before')), user(image)], {
+    capabilities: { image: true },
+    attachments: { readImageRequest: async () => ({ data: Uint8Array.of(1), mediaType: 'image/png' }) },
+  }), [text('[Past user]\nbefore'), text('\n\n[Current user]\n'), { type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
+});
+
 test('prefix reuse checks every input and trailing role without caching mutable messages', () => {
   const first = user(text('before'));
   const last = user(text('request'));
@@ -154,6 +177,45 @@ test('prefix reuse accepts projected tool and developer history but checks every
     change(changed);
     assert.equal(prefixLength(changed, previous), 0);
   }
+});
+
+test('three-round reuse treats assistant text resegmentation like cold replay', async () => {
+  const assistant = (...content) => ({ role: 'assistant', content });
+  const first = [user(text('one'))];
+  const firstSnapshot = snapshot(first, 'hello');
+  const split = assistant(text('he'), { type: 'reasoning', text: 'private' }, text('llo'));
+  const merged = assistant(text('hello'));
+  const second = [...first, split, user(text('two'))];
+  const secondPrepared = prepareHistory(second, firstSnapshot);
+  assert.equal(secondPrepared?.length, 2);
+  const secondSnapshot = snapshotPrepared(secondPrepared, 'world');
+  const third = [first[0], merged, second[2], assistant(text('wo'), { type: 'thinking' }, text('rld')), user(text('three'))];
+  assert.equal(prefixLength(third, secondSnapshot), 4);
+  const thirdSnapshot = snapshotPrepared(prepareHistory(third, secondSnapshot), 'done');
+  const fourth = [first[0], split, second[2], assistant(text('world')), third[4], assistant(text('done')), user(text('four'))];
+  assert.equal(prefixLength(fourth, thirdSnapshot), 6);
+  assert.deepEqual(snapshotPrepared(prepareHistory(third, secondSnapshot), 'done'), snapshot(third, 'done'));
+  assert.deepEqual(await buildPrompt(second), await buildPrompt([first[0], merged, second[2]]));
+  assert.deepEqual(await buildPrompt(third), await buildPrompt([first[0], merged, second[2], assistant(text('world')), third[4]]));
+
+  const changed = structuredClone(third);
+  changed[1].content[0].text = 'hellO';
+  assert.equal(prefixLength(changed, secondSnapshot), 0);
+  for (const boundary of [
+    { type: 'tool-call', id: 'c', name: 'lookup', arguments: '{}' }, image,
+  ]) {
+    const withBoundary = [first[0], assistant(text('he'), boundary, text('llo')), second[2]];
+    const baseline = snapshot(withBoundary, 'world');
+    const crossed = [first[0], assistant(text('hello'), boundary, text('')), second[2], assistant(text('world')), third[4]];
+    assert.equal(prefixLength(crossed, baseline), 0);
+  }
+  const empty = snapshot([first[0], assistant(text('')), second[2]], 'world');
+  assert.equal(prefixLength([first[0], assistant({ type: 'thinking' }), second[2], assistant(text('world')), third[4]], empty), 0);
+  const splitUser = snapshot([user(text('o'), text('ne'))], 'hello');
+  assert.equal(prefixLength([user(text('one')), assistant(text('hello')), second[2]], splitUser), 0);
+  const malformed = [first[0], assistant(text('he'), { type: 'thinking' }, { type: 'text', text: 42 }, text('llo')), second[2]];
+  assert.equal(snapshot(malformed, 'world'), undefined);
+  await assert.rejects(buildPrompt(malformed), /Invalid DSH text block/);
 });
 
 test('leading context labels are neutral without weakening their role', async () => {

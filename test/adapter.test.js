@@ -205,6 +205,34 @@ test('dense output keeps its first delta, order and block boundaries', fakeCliTe
   });
 });
 
+test('cold start snapshots nested text and attachment data in shallow-frozen messages', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', 'reply');
+    respond({ stopReason: 'end_turn' });
+  }`, async ({ stream, transcript }) => {
+    const first = { role: 'user', content: [
+      { type: 'text', text: 'original' },
+      { type: 'image', attachment: { attachmentId: 'image-one', name: 'original' } },
+    ] };
+    const messages = Object.freeze([Object.freeze(first)]);
+    Object.freeze(first.content);
+    const original = structuredClone(first);
+    const pending = collect(stream('ignored', { messages }));
+    // Cold-start session creation is the first await, after the input snapshot.
+    first.content[0].text = 'tampered text';
+    first.content[1].attachment.name = 'tampered attachment';
+    await pending;
+    await collect(stream('ignored', { messages: [original, message('assistant', 'reply'), user('follow')] }));
+    const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
+    assert.equal(prompts.length, 2);
+    assert.deepEqual(prompts[0].prompt, [
+      { type: 'text', text: 'original' },
+      { type: 'text', text: '[image "original": ACP agent does not accept images]' },
+    ]);
+    assert.deepEqual(prompts[1].prompt, [{ type: 'text', text: 'follow' }]);
+  }, {}, { trace: true });
+});
+
 test('busy session never sends a concurrent prompt or cancels its running turn', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     chunk('message', 'running');
@@ -365,8 +393,9 @@ test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly 
   if (method === 'session/prompt') {
     memo.promptId = id;
     const guidance = params.prompt[0]?.text;
-    if (!guidance?.includes('MCP server ' + memo.server.name) ||
+    if (!guidance?.startsWith('Only use tools from MCP server ' + memo.server.name + ' this turn.') ||
         !guidance.includes('Do not use built-in tools') ||
+        !guidance.includes('Report missing tools; never substitute.') ||
         params.prompt.at(-1)?.text !== 'test') throw new Error('Missing tool guidance');
     const args = { n: 1, toolSummary: 'Fixture tool' };
     const name = 'mcp_' + memo.server.name + '_eligible';
@@ -910,7 +939,7 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
       continue;
     }
     if (method === 'session/prompt') {
-      const hasTools = params.prompt[0]?.text?.startsWith('For this turn, use only tools');
+      const hasTools = params.prompt[0]?.text?.startsWith('Only use tools from MCP server ');
       setTimeout(() => {
         chunk('message', String(process.pid));
         respond({ stopReason: 'end_turn' });
@@ -1066,17 +1095,17 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
           row.method === 'session/set_config_option' && row.configId === 'thought_level' && row.pid === prompts[0].pid);
         assert.ok(setIdx > firstPromptIdx && setIdx < rows.findIndex(row => row.method === 'session/resume'));
       }
-      const guidance = 'For this turn, use only tools from MCP server ';
+      const guidance = 'Only use tools from MCP server ';
       const firstText = prompts[0].prompt.map(part => part.text ?? '').join('');
       const secondText = prompts[1].prompt.map(part => part.text ?? '').join('');
       assert.equal(firstText.split(guidance).length, 2);
       assert.equal(secondText.split(guidance).length, 2);
       assert.match(secondText, /beta/);
       if (cold) {
-        assert.match(secondText, /\[Historical user message\][\s\S]*alpha/);
-        assert.match(secondText, /\[Historical assistant message\][\s\S]*visible-one/);
+        assert.match(secondText, /\[Past user\][\s\S]*alpha/);
+        assert.match(secondText, /\[Past assistant\][\s\S]*visible-one/);
       } else {
-        assert.doesNotMatch(secondText, /alpha|visible-one|Historical assistant message/);
+        assert.doesNotMatch(secondText, /alpha|visible-one|\[Past assistant\]/);
       }
     }, host.ctx, { trace: true, maxProcesses: 1 });
   });

@@ -426,6 +426,24 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     return { config, model: structuredClone(known) };
   }
 
+  // Snapshot only fields consumed by prompt construction and history matching.
+  // Hidden reasoning and host metadata never enter either path; attachments and
+  // less common block types retain their complete, isolated structures.
+  function snapshotMessages(source) {
+    return source.map(message => {
+      if (!message || typeof message !== 'object') return structuredClone(message);
+      const sourceContent = message.content;
+      const content = Array.isArray(sourceContent) ? sourceContent.map(block => {
+        const type = block?.type;
+        if (type === 'text') return { type, text: block.text };
+        if (type === 'reasoning' || type === 'thinking') return { type };
+        return structuredClone(block);
+      }) : structuredClone(sourceContent);
+      return { role: message.role, toolCallId: message.toolCallId,
+        isError: message.isError, content };
+    });
+  }
+
   async function* generate(options, consumerSignal, prepared) {
     const signal = options.signal ? AbortSignal.any([options.signal, consumerSignal]) : consumerSignal;
     const key = options.purpose == null && nonempty(options.sessionId) ? options.sessionId : undefined;
@@ -459,7 +477,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         activeKeys.set(key, signal);
         entry = takeParked(key, backend);
       }
-      const messages = structuredClone(options.system ? [
+      const messages = snapshotMessages(options.system ? [
         { role: 'system', content: [{ type: 'text', text: options.system }] }, ...options.messages,
       ] : options.messages);
       const settings = structuredClone({ model: options.model, effort: options.reasoningEffort,
@@ -556,7 +574,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       checkLive(scoped);
       if (!prompt.length) throw failure('AGY_INVALID_REQUEST');
       if (entry.bridge) prompt.unshift({ type: 'text', text:
-        `For this turn, use only tools from MCP server ${entry.bridge.server.name}. Do not use built-in tools. If a needed tool is unavailable, report that instead of using another tool.\n\n` });
+        `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` });
       bindBridge(entry, request, scoped, sessionId);
 
       const queue = [];
