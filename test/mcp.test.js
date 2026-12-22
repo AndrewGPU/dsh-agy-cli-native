@@ -1,0 +1,261 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { captureToolContext, createBridge } from '../mcp.js';
+
+const provider = 'agy-cli-native';
+const schema = name => ({ name, description: name, parameters: { type: 'object', properties: {} } });
+
+async function fixture(t) {
+  const agent = { session: { id: 'session-a' } };
+  const other = { session: { id: 'session-b' } };
+  const registered = new Map([agent, other].map(item => [item.session.id, item]));
+  const allowed = schema('allowed');
+  const visible = new Map([allowed, schema('not_declared'), schema('duplicate')].map(item => [item.name, item]));
+  const controller = new AbortController();
+  const options = { provider, sessionId: agent.session.id, signal: controller.signal, tools: [...visible.values()] };
+  const calls = [];
+  const tools = {
+    get(name, owner) { assert.equal(owner, agent); return visible.get(name); },
+    async execute(input) {
+      calls.push(input);
+      return { results: [{ callId: input.calls[0].id, result: { isError: false, content: [{ type: 'text', text: 'ok' }] } }] };
+    },
+  };
+  const agents = { get: id => registered.get(id), withInitiator: (owner, run) => {
+    assert.equal(owner, agent);
+    return run();
+  } };
+  let assemble;
+  const services = { agents, tools };
+  const ctx = {
+    on(event, handle) { assert.equal(event, 'system-prompt/assemble'); assemble = handle; return () => { assemble = undefined; }; },
+    get: name => services[name],
+  };
+  const capture = captureToolContext(ctx);
+  const bridge = await createBridge(ctx, capture);
+  t.after(async () => { capture.dispose(); await bridge.close(); });
+  const omitted = schema('not_in_request');
+  visible.set(omitted.name, omitted);
+  const toolStep = { agent, declarations: [allowed, visible.get('duplicate'), omitted],
+    declares: definition => toolStep.declarations.includes(definition) };
+  const prompt = { agent, session: agent.session, scope: { parent: agent }, signal: controller.signal,
+    modelSelection: { provider }, toolStep };
+  const assembled = { sections: [] }; // rc.4 attaches final tools outside this hook.
+  async function request(method, params, headers, signal) {
+    const response = await fetch(bridge.server.url, {
+      method: 'POST', signal,
+      headers: { 'content-type': 'application/json',
+        ...Object.fromEntries(bridge.server.headers.map(({ name, value }) => [name, value])), ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    return response.ok ? (await response.json()).result : response.status;
+  }
+  let serial = 0;
+  const makeCall = (overrides = {}) => ({ sessionUpdate: 'tool_call', toolCallId: `call-${++serial}`,
+    name: `mcp_${bridge.server.name}_allowed`, status: 'pending',
+    args: { n: 1, toolSummary: 'Run echo' }, rawInput: { toolSummary: 'Run echo', n: 1 }, ...overrides });
+  const observe = (update, sessionId = 'acp-a') => bridge.observe({ update, sessionId });
+  const permission = (toolCall, overrides) => bridge.permission({ sessionId: 'acp-a', toolCall,
+    options: [{ optionId: 'yes', kind: 'allow_once' }, { optionId: 'no', kind: 'reject_once' }], ...overrides });
+  function authorize() {
+    const toolCall = makeCall();
+    assert.equal(observe(toolCall), true);
+    assert.deepEqual(permission(toolCall), { outcome: { outcome: 'selected', optionId: 'yes' } });
+    return toolCall;
+  }
+  return { agent, other, registered, allowed, visible, controller, options, calls, tools, capture, bridge, toolStep,
+    makeCall, observe, permission, authorize, services,
+    assemble: (overrides, next = async () => assembled) => assemble(assembled, { ...prompt, ...overrides }, next),
+    request, list: async () => (await request('tools/list')).tools.map(tool => tool.name),
+    call: (name = 'allowed', signal, args = { n: 1 }) => request('tools/call', { name, arguments: args }, undefined, signal) };
+}
+
+const deadline = { timeout: 3_000 };
+
+test('MCP intersects the model face with ToolStep and the live scoped registry', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  f.options.tools.push(schema('forged'), { name: 'duplicate' });
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.deepEqual(await f.list(), ['allowed'], 'session/new can discover tools but cannot execute them');
+  assert.equal((await f.call()).isError, true);
+  f.bridge.bind(f.options, 'acp-a');
+  assert.equal((await f.call('not_declared')).isError, true);
+  assert.equal((await f.call('not_in_request')).isError, true);
+  assert.equal((await f.call('forged')).isError, true);
+  assert.equal((await f.call()).isError, true, 'MCP alone cannot authorize a call');
+  const update = f.authorize();
+  assert.equal(f.permission(update), undefined, 'duplicate ACP permission cannot acquire another grant');
+  assert.equal((await f.call('allowed', undefined, { n: 2 })).isError, true);
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
+  assert.equal((await f.call()).isError, true, 'HTTP grant was consumed');
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].agent, f.agent);
+  assert.equal(f.calls[0].toolStep, f.toolStep);
+  assert.equal('toolSet' in f.calls[0] || 'log' in f.calls[0], false);
+  assert.equal(f.calls[0].calls[0].arguments, '{"n":1}');
+  f.authorize();
+  f.visible.set('allowed', schema('allowed')); // Same name, different DSH registration.
+  assert.deepEqual(await f.list(), []);
+  f.visible.set('allowed', f.allowed);
+  assert.equal((await f.call()).isError, true, 'observed revocation cannot restore the old grant');
+  assert.equal(f.calls.length, 1);
+});
+
+test('MCP fails closed across request identities, sessions, and untrusted wire claims', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  for (const override of [ { provider: 'other' }, { purpose: 'summary' }, { sessionId: f.other.session.id },
+    { signal: new AbortController().signal } ]) assert.equal(f.capture.get({ ...f.options, ...override }), undefined);
+  f.bridge.bind({ ...f.options, signal: new AbortController().signal }, 'acp-a', f.options.signal);
+  assert.deepEqual(await f.list(), [], 'an adapter lifetime signal does not grant host authority');
+  f.bridge.bind(f.options, 'acp-a');
+  await f.assemble({ signal: new AbortController().signal, toolStep: undefined });
+  assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
+  assert.equal(await f.request('tools/list', undefined, { 'x-dsh-mcp-token': '0'.repeat(64) }), 403);
+  assert.equal(await f.request('tools/list', undefined, { origin: 'https://untrusted.invalid' }), 403);
+  const toolCall = f.makeCall();
+  const spoof = { ...toolCall, name: `mcp_host_tools_allowed`, title: 'allowed', _meta: { name: toolCall.name } };
+  for (const update of [spoof, { ...toolCall, sessionUpdate: 'tool_call_update' }]) {
+    assert.equal(f.observe(update), false);
+    assert.equal(f.permission(update), undefined);
+  }
+  assert.equal(f.observe(toolCall, 'acp-b'), false);
+  assert.equal(f.permission(toolCall), undefined, 'permission alone is not a witnessed tool call');
+  assert.equal(f.observe({ ...toolCall, status: 'in_progress' }), true);
+  assert.equal(f.observe({ ...toolCall, sessionUpdate: 'tool_call_update' }), true);
+  assert.equal(f.permission(toolCall, { sessionId: 'acp-b' }), undefined);
+  assert.equal(f.permission({ ...toolCall, rawInput: { n: 2 }, args: { n: 2 } }), undefined);
+  assert.equal(f.permission(toolCall, { options: [{ optionId: 'yes', kind: 'allow_once' },
+    { optionId: 'yes', kind: 'reject_once' }] }), undefined);
+  assert.equal(f.permission(toolCall), undefined, 'invalid permission cannot be retried');
+  const pending = f.authorize();
+  assert.equal(f.observe({ ...pending, sessionUpdate: 'tool_call_update', status: 'failed' }), true);
+  assert.equal((await f.call()).isError, true, 'terminal update revoked its unused grant');
+  f.authorize();
+  assert.throws(() => f.bridge.bind(f.options, 'acp-b'), /another ACP session/);
+  assert.deepEqual(await f.list(), []);
+  f.bridge.bind(f.options, 'acp-a');
+  assert.throws(() => f.bridge.bind({ ...f.options, sessionId: f.other.session.id }, 'acp-a'), /another host session/);
+  assert.equal((await f.call()).isError, true);
+  f.registered.set(f.agent.session.id, { session: f.agent.session });
+  f.bridge.bind(f.options, 'acp-a');
+  assert.deepEqual(await f.list(), []);
+  assert.equal(f.calls.length, 0);
+});
+
+test('MCP preserves the legacy scoped gate, never falling back from an invalid ToolStep', deadline, async t => {
+  const f = await fixture(t);
+  const admitted = new Map([[f.allowed.name, f.allowed]]);
+  const toolSet = { view: owner => owner === f.agent ? admitted : new Map() };
+  await f.assemble({ toolStep: undefined, toolSet });
+  f.bridge.bind(f.options, 'acp-a');
+  assert.deepEqual(await f.list(), ['allowed']);
+  f.authorize();
+  assert.equal((await f.call()).isError, undefined);
+  assert.equal(f.calls[0].toolSet, toolSet);
+  assert.equal('toolStep' in f.calls[0], false);
+  admitted.clear();
+  assert.deepEqual(await f.list(), []);
+  assert.equal((await f.call()).isError, true);
+  admitted.set(f.allowed.name, f.allowed);
+  const delayed = Promise.withResolvers();
+  const older = f.assemble({ toolStep: undefined, toolSet }, () => delayed.promise);
+  await f.assemble({ toolSet, toolStep: { ...f.toolStep, agent: f.other } });
+  delayed.resolve({ sections: [] });
+  await older;
+  f.bridge.bind(f.options, 'acp-a');
+  assert.deepEqual(await f.list(), [], 'late assembly cannot restore a revoked context');
+});
+
+test('MCP projects authoritative image results within the host budget and signal', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const ref = { attachmentId: 'fixture' };
+  let reads = 0;
+  let isError = false;
+  let overBudget = false;
+  let started;
+  let executionSignal;
+  const attachments = { async readImageRequest(input, target, signal) {
+    assert.equal(signal, executionSignal);
+    assert.equal(input, ref);
+    assert.equal(target.maxImageBytes, 1024 * 1024);
+    reads++;
+    if (started) {
+      started.resolve();
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      signal.throwIfAborted();
+    }
+    return { data: Buffer.alloc(overBudget ? target.maxImageBytes + 1 : 1), mediaType: 'image/png' };
+  } };
+  f.services.attachments = attachments;
+  f.tools.execute = async ({ calls, signal }) => {
+    executionSignal = signal;
+    return { results: [{ callId: calls[0].id, result: { isError, content: [
+      { type: 'image', attachment: ref }, { type: 'image', attachment: ref, offloaded: true },
+    ] } }] };
+  };
+  f.authorize();
+  assert.deepEqual((await f.call()).content[0], { type: 'image', data: 'AA==', mimeType: 'image/png' });
+  assert.equal(reads, 1, 'offloaded bytes are not read');
+  overBudget = true;
+  f.authorize();
+  assert.equal((await f.call()).content[0].type, 'text');
+  for (isError of [undefined, true]) {
+    f.authorize();
+    assert.equal((await f.call()).isError, true);
+  }
+  assert.equal(reads, 2, 'unsuccessful or invalid execution results do not read attachments');
+  isError = false;
+  started = Promise.withResolvers();
+  f.authorize();
+  const reply = f.call();
+  await started.promise;
+  f.bridge.unbind();
+  assert.equal((await reply).isError, true);
+  assert.equal(reads, 3);
+});
+
+test('MCP aborts in-flight work when its call, authorization, or transport ends', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  for (const end of ['step', 'disconnect', 'terminal', 'registry', 'adapter', 'turn', 'close']) {
+    const { promise: running, resolve: started } = Promise.withResolvers();
+    const { promise: stopped, resolve: aborted } = Promise.withResolvers();
+    const client = new AbortController();
+    const adapter = new AbortController();
+    const controller = end === 'close' ? new AbortController() : f.controller;
+    const opts = { ...f.options, signal: controller.signal };
+    if (end === 'close') await f.assemble({ signal: controller.signal });
+    f.tools.execute = async ({ signal }) => {
+      signal.addEventListener('abort', () => aborted(signal.aborted), { once: true });
+      started();
+      await stopped;
+    };
+    assert.equal(f.bridge.bind(opts, 'acp-a', adapter.signal), true);
+    const update = f.authorize();
+    const result = f.call('allowed', client.signal).catch(error => error);
+    await running;
+    if (end === 'step') await f.assemble(); // Same turn signal, different step.
+    if (end === 'disconnect') client.abort();
+    if (end === 'terminal') assert.equal(f.observe({ ...update, sessionUpdate: 'tool_call_update', status: 'failed' }), true);
+    if (end === 'registry') {
+      f.visible.delete('allowed');
+      assert.deepEqual(await f.list(), ['duplicate']);
+      f.visible.set('allowed', f.allowed);
+    }
+    if (end === 'adapter') adapter.abort();
+    if (end === 'turn') controller.abort();
+    if (end === 'close') await f.bridge.close();
+    assert.equal(await stopped, true);
+    const reply = await result;
+    if (end === 'disconnect' || end === 'close') assert.ok(reply instanceof Error);
+    else {
+      assert.equal(reply.isError, true);
+      if (end === 'registry') assert.deepEqual(await f.list(), ['duplicate']);
+      else if (end !== 'terminal') assert.deepEqual(await f.list(), []);
+    }
+  }
+});

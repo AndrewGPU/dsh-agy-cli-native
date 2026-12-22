@@ -1,0 +1,7 @@
+url: https://github.com/AndrewGPU/dsh-agy-cli-native
+name: AndrewGPU/dsh-agy-cli-native
+category: model
+description:
+  en: 'Adds a DSH model provider backed by a separately installed local Antigravity CLI over ACP.'
+  zh: '通过 ACP 接入另行安装的本机 Antigravity CLI，作为 DSH 模型提供方。'
+tarball: https://github.com/AndrewGPU/dsh-agy-cli-native/releases/download/v0.1.0/dsh-agy-cli-native-0.1.0.tgz

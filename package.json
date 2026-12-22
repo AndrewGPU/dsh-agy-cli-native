@@ -1,0 +1,40 @@
+{
+  "name": "dsh-agy-cli-native",
+  "version": "0.1.0",
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
+  "description": "Native DeepSeek Harness model provider backed by the local Antigravity CLI",
+  "author": { "name": "andrew", "email": "freegpu1@gmail.com" },
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/AndrewGPU/dsh-agy-cli-native.git" },
+  "homepage": "https://github.com/AndrewGPU/dsh-agy-cli-native#readme",
+  "bugs": { "url": "https://github.com/AndrewGPU/dsh-agy-cli-native/issues" },
+  "keywords": ["deepseek-harness", "dsh-plugin", "antigravity", "agy", "acp", "model-provider"],
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.js",
+    "adapter.js",
+    "mcp.js",
+    "messages.js",
+    "models.js",
+    "rpc.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": { "test": "node --test" },
+  "engines": { "dsh": ">=0.3.0-rc.4 <0.4.0-0" },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.4 <0.4.0-0",
+    "@deepseek-ai/schemastery": "~3.20.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": { "optional": true },
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

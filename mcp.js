@@ -1,0 +1,485 @@
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createServer } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
+
+const PROVIDER = 'agy-cli-native';
+const MAX_TOOL_CALLS = 256;
+const TOOL_STATES = new Set(['pending', 'in_progress', 'completed', 'failed']);
+const TOKEN = 'x-dsh-mcp-token';
+const BODY_LIMIT = 1024 * 1024;
+const RESULT_LIMIT = 8 * 1024 * 1024;
+const IMAGE_LIMIT = 1024 * 1024;
+const MAX_RESULT_IMAGES = 8;
+const IMAGE_MIME = /^image\/[a-z0-9.+-]{1,64}$/i;
+const VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26']);
+const own = (object, key) => Object.hasOwn(object, key);
+const record = value => value != null && typeof value === 'object' && !Array.isArray(value);
+const string = value => typeof value === 'string' && value.length !== 0;
+
+function stepDeclarations(agent, toolStep, toolSet) {
+  if (toolSet !== undefined && typeof toolSet?.view !== 'function') return;
+  const legacy = toolSet?.view(agent);
+  if (toolSet !== undefined && !(legacy instanceof Map)) return;
+  if (toolStep === undefined) return legacy && new Map(legacy);
+  if (toolStep?.agent !== agent || typeof toolStep.declares !== 'function') return;
+  const { declarations } = toolStep;
+  if (!Array.isArray(declarations)) return;
+  const admitted = new Map();
+  for (const entry of declarations) {
+    if (!string(entry?.name) || admitted.has(entry.name) || !toolStep.declares(entry)) return;
+    if (!legacy || legacy.get(entry.name) === entry) admitted.set(entry.name, entry);
+  }
+  return admitted;
+}
+
+// The hook scope is for event routing, not the request principal. Bind the
+// captured declarations to the registered Agent, its Session and the exact
+// turn signal. The signal can be reused by subsequent steps of the same turn.
+export function captureToolContext(ctx) {
+  let contexts = new WeakMap();
+  const lifetime = new AbortController();
+  const stop = ctx.on?.('system-prompt/assemble', async (_assembly, context, next) => {
+    const { agent, session, signal, toolStep, toolSet, modelSelection } = context ?? {};
+    let captured;
+    if (!lifetime.signal.aborted && signal instanceof AbortSignal && !signal.aborted &&
+        string(agent?.session?.id) && ctx.get?.('agents')?.get?.(agent.session.id) === agent &&
+        (session === undefined || session === agent.session) && string(modelSelection?.provider)) {
+      const previous = contexts.get(agent);
+      // An unrelated assembly without a step gate is not a new tool request.
+      if (toolStep === undefined && toolSet === undefined && previous?.requestSignal !== signal) return next();
+      contexts.delete(agent);
+      if (modelSelection.provider === PROVIDER) {
+        let declarations;
+        try { declarations = stepDeclarations(agent, toolStep, toolSet); }
+        catch { /* A failed scoped resolution grants no tools. */ }
+        if (declarations) {
+          const revocation = new AbortController();
+          captured = { agent, session: agent.session, requestSignal: signal, toolStep, toolSet,
+            declarations, revocation, ready: false,
+            signal: AbortSignal.any([signal, lifetime.signal, revocation.signal]) };
+          contexts.set(agent, captured);
+        }
+      }
+      previous?.revocation.abort();
+    }
+    try {
+      const presentation = await next();
+      if (captured) captured.ready = true;
+      return presentation;
+    } catch (error) {
+      captured?.revocation.abort();
+      throw error;
+    }
+  });
+  return {
+    get(options) {
+      if (lifetime.signal.aborted || options?.provider !== PROVIDER || options.purpose != null ||
+          !(options.signal instanceof AbortSignal) || options.signal.aborted || !string(options.sessionId)) return;
+      const agent = ctx.get?.('agents')?.get?.(options.sessionId);
+      const captured = contexts.get(agent);
+      if (captured?.ready && !captured.signal.aborted && captured.requestSignal === options.signal &&
+          captured.session === agent.session && agent.session.id === options.sessionId) return captured;
+    },
+    dispose() {
+      if (lifetime.signal.aborted) return;
+      lifetime.abort();
+      contexts = new WeakMap();
+      if (typeof stop === 'function') stop();
+    },
+  };
+}
+
+function toolCatalog(tools, declarations) {
+  const result = new Map();
+  const seen = new Set();
+  if (!Array.isArray(tools)) return result;
+  for (const item of tools) {
+    const name = item?.name;
+    if (!string(name) || !/^[A-Za-z0-9_.-]{1,128}$/.test(name) || !declarations.has(name)) continue;
+    if (seen.has(name)) {
+      result.delete(name);
+      continue;
+    }
+    seen.add(name);
+    if (typeof item.description !== 'string' || !record(item.parameters)) continue;
+    const inputSchema = structuredClone(item.parameters);
+    if (inputSchema.type != null && inputSchema.type !== 'object') continue;
+    inputSchema.type = 'object';
+    result.set(name, { name, description: item.description, inputSchema });
+  }
+  return result;
+}
+
+function isDeclaredNow(tools, context, name) {
+  const { agent, declarations, toolSet, toolStep } = context;
+  const declared = declarations.get(name);
+  try {
+    return declared?.name === name && tools?.get?.(name, agent) === declared &&
+      (!toolStep || toolStep.declares(declared)) && (!toolSet || toolSet.view(agent).get(name) === declared);
+  } catch { return false; }
+}
+
+// agy 1.6.2 adds top-level toolSummary in ACP but not in the MCP arguments.
+// Do not discard a field the host declared, or accept mismatched ACP fields.
+function acpArguments(update, tool) {
+  if (!record(update.rawInput) || !record(update.args) || !isDeepStrictEqual(update.rawInput, update.args)) return;
+  const args = { ...update.rawInput };
+  if (typeof args.toolSummary === 'string' && !own(tool.inputSchema.properties ?? {}, 'toolSummary')) delete args.toolSummary;
+  return args;
+}
+
+function error(code, message) { return { error: { code, message } }; }
+function failure(text = 'The host tool failed or was denied.') {
+  return { isError: true, content: [{ type: 'text', text }] };
+}
+async function modelContent(result, ctx, signal) {
+  // This is the authoritative ToolExecutionResult, not ToolResultMessage
+  // (the latter has an optional error flag in history).
+  if (result?.isError !== false || !Array.isArray(result.content)) return failure();
+  const content = [];
+  let remaining = RESULT_LIMIT - 1024; // Reserve the MCP result envelope.
+  let images = 0;
+  for (const part of result.content) {
+    signal.throwIfAborted();
+    let item;
+    if (part?.type === 'text' && typeof part.text === 'string') {
+      if (part.text.length > remaining) return failure('The host tool result exceeds the bridge limit.');
+      item = { type: 'text', text: part.text };
+    } else if (part?.type === 'image') {
+      const maxImageBytes = Math.min(IMAGE_LIMIT, Math.floor(Math.max(0, remaining - 128) / 4) * 3);
+      if (part.offloaded !== true && ++images <= MAX_RESULT_IMAGES && maxImageBytes > 0) {
+        const ref = part.attachment;
+        const attachments = ctx.get?.('attachments');
+        if (string(ref?.attachmentId) && typeof attachments?.readImageRequest === 'function') {
+          try {
+            const image = await attachments.readImageRequest(ref, {
+              width: 2048, height: 2048, maxImageBytes, imageTargetBytes: maxImageBytes,
+            }, signal);
+            signal.throwIfAborted();
+            if (image?.data instanceof Uint8Array && image.data.byteLength > 0 && image.data.byteLength <= maxImageBytes &&
+                typeof image.mediaType === 'string' && IMAGE_MIME.test(image.mediaType)) {
+              item = { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
+            }
+          } catch { signal.throwIfAborted(); }
+        } else if (!ref && string(part.data) && part.data.length <= Math.floor(maxImageBytes / 3) * 4 &&
+            part.data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(part.data) &&
+            typeof part.mimeType === 'string' && IMAGE_MIME.test(part.mimeType)) {
+          item = { type: 'image', data: part.data, mimeType: part.mimeType };
+        }
+      }
+      item ??= { type: 'text', text: '[Image unavailable in the host tool result]' };
+    }
+    if (item) {
+      remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (remaining < 0) return failure('The host tool result exceeds the bridge limit.');
+      content.push(item);
+    }
+  }
+  return { content };
+}
+
+function abortsFor(req, res) {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  req.once('aborted', abort);
+  res.once('close', abort);
+  return controller.signal;
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', bytes => {
+      size += bytes.length;
+      if (size > BODY_LIMIT) {
+        req.pause();
+        resolve(undefined);
+      } else chunks.push(bytes);
+    });
+    req.once('end', () => resolve(Buffer.concat(chunks, size)));
+    req.once('aborted', () => reject(new Error('Request disconnected')));
+    req.once('error', reject);
+  });
+}
+
+function send(res, status, payload, close = false) {
+  if (res.destroyed || res.writableEnded) return;
+  const headers = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+  if (status === 405) headers.allow = 'POST';
+  if (close) headers.connection = 'close';
+  if (payload === undefined) {
+    res.writeHead(status, headers).end();
+    return;
+  }
+  const body = JSON.stringify(payload);
+  if (Buffer.byteLength(body) > RESULT_LIMIT) {
+    const result = own(payload, 'result') && own(payload.result, 'content')
+      ? { result: failure('The host tool result exceeds the bridge limit.') }
+      : error(-32603, 'Response exceeds the bridge limit');
+    send(res, status, { jsonrpc: '2.0', id: payload.id, ...result }, close);
+    return;
+  }
+  res.writeHead(status, { ...headers, 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+/** One loopback MCP endpoint, dedicated to a single ACP process and session. */
+export async function createBridge(ctx, toolContext) {
+  // Separate this in-memory catalog from names configured natively in agy.
+  const serverName = `dsh_${randomBytes(12).toString('hex')}`;
+  const path = `/mcp/${randomBytes(24).toString('hex')}`;
+  const token = randomBytes(32).toString('hex');
+  const expected = Buffer.from(token);
+  const sockets = new Set();
+  let authority;
+  let origin;
+  let lease;
+  let hostSession;
+  let hostAgent;
+  let acpSession;
+  let closing;
+
+  function unbind() {
+    const current = lease;
+    lease = undefined;
+    if (current) {
+      current.signal.removeEventListener('abort', current.onAbort);
+      current.revocation.abort();
+      current.seen.clear();
+    }
+  }
+
+  function bind(options, acpSessionId, adapterSignal) {
+    unbind();
+    if (closing || (adapterSignal !== undefined && !(adapterSignal instanceof AbortSignal))) return false;
+    if (acpSessionId !== undefined && (!string(acpSessionId) || (acpSession && acpSession !== acpSessionId))) {
+      throw new Error('Cannot rebind MCP bridge to another ACP session');
+    }
+    if (!string(options?.sessionId) || (hostSession && hostSession !== options.sessionId)) {
+      if (hostSession) throw new Error('Cannot rebind MCP bridge to another host session');
+      return false;
+    }
+    hostSession = options.sessionId;
+    if (acpSessionId !== undefined) acpSession = acpSessionId;
+    const context = toolContext?.get(options);
+    if (!context || context.agent.session.id !== hostSession || (hostAgent && hostAgent !== context.agent)) return false;
+    hostAgent = context.agent;
+    const { provider, sessionId, purpose } = options;
+    // The adapter lifetime can only narrow a lease authorized by the host signal.
+    const signal = adapterSignal === undefined ? context.signal : AbortSignal.any([context.signal, adapterSignal]);
+    const tools = toolCatalog(options.tools, context.declarations);
+    const registry = ctx.get?.('tools');
+    for (const name of tools.keys()) if (!isDeclaredNow(registry, context, name)) tools.delete(name);
+    if (signal.aborted || tools.size === 0) return false;
+    const wireTools = new Map([...tools].map(([name, tool]) => [`mcp_${serverName}_${name}`, tool]));
+    const current = { request: { provider, sessionId, purpose, signal: options.signal }, context,
+      tools, wireTools, seen: new Map(), grantSequence: 0, acpSessionId, signal, revocation: new AbortController(), onAbort: () => {
+        if (lease === current) unbind();
+      } };
+    lease = current;
+    signal.addEventListener('abort', current.onAbort, { once: true });
+    return true;
+  }
+
+  function live(current) {
+    return current && lease === current && !current.signal.aborted &&
+      toolContext.get(current.request) === current.context;
+  }
+
+  function available(current, name, registry = ctx.get?.('tools')) {
+    if (!current.tools.has(name)) return false;
+    if (isDeclaredNow(registry, current.context, name)) return true;
+    // An observed withdrawal never regains authority within this lease.
+    current.tools.delete(name);
+    for (const pending of current.seen.values()) if (pending.tool.name === name) {
+      pending.grant = undefined;
+      pending.inflight?.abort();
+    }
+    return false;
+  }
+
+  function listedTools(current) {
+    return live(current) ? [...current.tools.values()].filter(({ name }) => available(current, name)) : [];
+  }
+
+  function observe(params) {
+    const current = lease;
+    if (!live(current) || !current.acpSessionId || params?.sessionId !== current.acpSessionId) return false;
+    const update = params.update;
+    if (!string(update?.toolCallId) || !TOOL_STATES.has(update.status)) return false;
+    const id = update.toolCallId;
+    const previous = current.seen.get(id);
+    if (update.sessionUpdate === 'tool_call_update') {
+      if (!previous || update.name !== previous.wireName) return false;
+      if (update.status === 'completed' || update.status === 'failed') {
+        previous.finished = true;
+        previous.grant = undefined;
+        previous.inflight?.abort();
+      }
+      return true;
+    }
+    if (update.sessionUpdate !== 'tool_call' || previous || current.seen.size >= MAX_TOOL_CALLS ||
+        (update.status !== 'pending' && update.status !== 'in_progress')) return false;
+    const tool = current.wireTools.get(update.name);
+    if (!tool || !available(current, tool.name)) return false;
+    const args = acpArguments(update, tool);
+    if (!args) return false;
+    current.seen.set(id, { tool, wireName: update.name, args: structuredClone(args) });
+    return true;
+  }
+
+  function permission(params) {
+    const current = lease;
+    if (!live(current) || !current.acpSessionId || params?.sessionId !== current.acpSessionId) return;
+    const call = params.toolCall;
+    const pending = current.seen.get(call?.toolCallId);
+    if (!pending || pending.finished || pending.asked || call.name !== pending.wireName || call.status !== 'pending' ||
+        !isDeepStrictEqual(acpArguments(call, pending.tool), pending.args) ||
+        !available(current, pending.tool.name)) return;
+    pending.asked = true;
+    if (!Array.isArray(params.options)) return;
+    const candidates = params.options.filter(option => option?.kind === 'allow_once');
+    if (candidates.length !== 1) return;
+    const [{ optionId }] = candidates;
+    if (string(optionId) && params.options.filter(option => option?.optionId === optionId).length === 1) {
+      pending.grant = ++current.grantSequence;
+      return { outcome: { outcome: 'selected', optionId } };
+    }
+  }
+
+  async function call(current, grantSequence, params, requestSignal) {
+    if (!record(params) || !string(params.name) ||
+        (own(params, 'arguments') && !record(params.arguments))) return error(-32602, 'Invalid tool call');
+    if (!live(current) || !current.acpSessionId || !available(current, params.name)) {
+      return { result: failure('This tool is not available for the current host request.') };
+    }
+    const { agent, toolSet, toolStep } = current.context;
+    const agents = ctx.get?.('agents');
+    if (typeof agents?.withInitiator !== 'function' ||
+        agents.get?.(current.request.sessionId) !== agent) return { result: failure() };
+    // HTTP does not carry the ACP ID on the observed wire. Match exact tool +
+    // arguments, refuse ambiguity, and consume before yielding to other calls.
+    const args = params.arguments ?? {};
+    const grants = [...current.seen.values()].filter(pending => pending.grant && pending.grant <= grantSequence &&
+      pending.tool.name === params.name && isDeepStrictEqual(pending.args, args));
+    if (grants.length !== 1) return { result: failure('This tool call was not authorized by ACP.') };
+    const [pending] = grants;
+    pending.grant = undefined;
+    pending.inflight = new AbortController();
+    const signal = AbortSignal.any([current.signal, current.revocation.signal, requestSignal, pending.inflight.signal]);
+    const active = registry => !signal.aborted && !pending.finished && live(current) &&
+      available(current, params.name, registry);
+    const id = randomUUID();
+    try {
+      const batch = await agents.withInitiator(agent, async () => {
+        const tools = ctx.get?.('tools');
+        if (typeof tools?.execute !== 'function' || !active(tools)) return;
+        // Do not pass `log`: MCP calls execute while the assistant response is
+        // still streaming, and ToolBatchInput.log is for committed model calls.
+        return tools.execute({
+          calls: [{ type: 'tool-call', id, name: params.name, arguments: JSON.stringify(args) }],
+          agent, signal, ...(toolSet === undefined ? {} : { toolSet }), ...(toolStep === undefined ? {} : { toolStep }),
+        });
+      });
+      if (!active()) return { result: failure('The host request ended.') };
+      const result = await modelContent(batch?.results?.find(item => item.callId === id)?.result, ctx, signal);
+      return { result: active() ? result : failure('The host request ended.') };
+    } finally {
+      pending.inflight = undefined;
+    }
+  }
+
+  async function handle(req, res) {
+    // Capture the lease at arrival, not after body parsing: a pending request
+    // must never inherit authorization from a replacement lease.
+    const current = lease;
+    const grantSequence = current?.grantSequence;
+    const requestSignal = abortsFor(req, res);
+    const reject = status => send(res, status, undefined, true);
+    const supplied = req.headers[TOKEN];
+    const unique = req.headersDistinct;
+    if (req.socket.remoteAddress !== '127.0.0.1' || req.headers.host !== authority || unique.host?.length !== 1 ||
+        (req.headers.origin !== undefined && (req.headers.origin !== origin || unique.origin?.length !== 1)) ||
+        req.headers.forwarded !== undefined || Object.keys(req.headers).some(key => key.startsWith('x-forwarded-'))) return reject(403);
+    if (req.url !== path) return reject(404);
+    if (unique[TOKEN]?.length !== 1 || typeof supplied !== 'string' || !/^[0-9a-f]{64}$/.test(supplied) ||
+        !timingSafeEqual(expected, Buffer.from(supplied))) return reject(403);
+    if (req.method !== 'POST') return reject(405);
+    if (unique['content-type']?.length !== 1 || !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type']) ||
+        req.headers['content-encoding'] !== undefined || req.headers['mcp-session-id'] !== undefined) return reject(415);
+    const version = req.headers['mcp-protocol-version'];
+    if (version !== undefined && (unique['mcp-protocol-version']?.length !== 1 || !VERSIONS.has(version))) return reject(400);
+    if (req.headers['content-length'] !== undefined && Number(req.headers['content-length']) > BODY_LIMIT) return reject(413);
+    const bytes = await readBody(req);
+    if (!bytes) return reject(413);
+    if (requestSignal.aborted) return;
+    let message;
+    try { message = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
+    catch { return send(res, 400, { jsonrpc: '2.0', id: null, ...error(-32700, 'Invalid JSON') }); }
+    const id = record(message) && own(message, 'id') ? message.id : undefined;
+    const validId = id === undefined || typeof id === 'string' || Number.isSafeInteger(id);
+    if (!record(message) || message.jsonrpc !== '2.0' || !string(message.method) || !validId) {
+      return send(res, 400, { jsonrpc: '2.0', id: validId ? id ?? null : null, ...error(-32600, 'Invalid request') });
+    }
+    if (id === undefined) {
+      if (message.method === 'notifications/initialized') return send(res, 202);
+      return reject(400);
+    }
+    const { method, params } = message;
+    let reply;
+    try {
+      switch (method) {
+        case 'initialize':
+          reply = !record(params) || !string(params.protocolVersion) ? error(-32602, 'Invalid initialization') : {
+            result: {
+              protocolVersion: VERSIONS.has(params.protocolVersion) ? params.protocolVersion : '2025-03-26',
+              capabilities: { tools: {} }, serverInfo: { name: serverName, version: '1.0.0' },
+            },
+          };
+          break;
+        case 'ping': reply = { result: {} }; break;
+        case 'tools/list': reply = { result: { tools: listedTools(current) } }; break;
+        case 'tools/call': reply = await call(current, grantSequence, params, requestSignal); break;
+        default: reply = error(-32601, 'Method not found');
+      }
+    } catch {
+      reply = method === 'tools/call' ? { result: failure() } : error(-32603, 'Host bridge failed');
+    }
+    if (!requestSignal.aborted) send(res, 200, { jsonrpc: '2.0', id, ...reply });
+  }
+
+  const http = createServer({ maxHeaderSize: 16 * 1024, headersTimeout: 5_000, requestTimeout: 10_000,
+    connectionsCheckingInterval: 1_000, keepAliveTimeout: 2_000 }, (req, res) => {
+    void handle(req, res).catch(() => send(res, 500, undefined, true));
+  });
+  http.on('checkContinue', (_req, res) => send(res, 417, undefined, true));
+  http.on('connection', socket => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  http.maxConnections = 16;
+  await new Promise((resolve, reject) => {
+    http.once('error', reject);
+    http.listen(0, '127.0.0.1', () => {
+      http.off('error', reject);
+      authority = `127.0.0.1:${http.address().port}`;
+      origin = `http://${authority}`;
+      resolve();
+    });
+  });
+  http.unref();
+  function close() {
+    if (!closing) {
+      closing = new Promise(resolve => http.close(resolve));
+      unbind();
+      hostAgent = undefined;
+      for (const socket of sockets) socket.destroy();
+      expected.fill(0);
+    }
+    return closing;
+  }
+  const server = Object.freeze({ type: 'http', name: serverName, url: origin + path,
+    headers: Object.freeze([Object.freeze({ name: TOKEN, value: token })]) });
+  return { server, bind, unbind, close, observe, permission };
+}
