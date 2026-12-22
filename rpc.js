@@ -43,16 +43,21 @@ function childEnvironment() {
 export function spawnAgy(_ctx, {
   binary = 'agy', cwd, args = ['acp', '--stdio', '--disable-telemetry', '--sandbox'], permission,
 } = {}) {
+  const detached = process.platform !== 'win32';
   let child;
   try {
     // DSH's subprocess service merges a parent base; ACP needs an exact allowlist.
     child = spawn(binary, args, {
       cwd, env: childEnvironment(), shell: false, windowsHide: true,
+      ...(detached ? { detached: true } : {}),
       stdio: ['pipe', 'pipe', 'ignore'],
     });
   } catch (error) {
     throw failure(error?.code === 'ENOENT' ? 'NOT_FOUND' : 'SPAWN_FAILED');
   }
+  const groupId = detached && Number.isSafeInteger(child.pid) && child.pid > 1 ? child.pid : null;
+  let groupActive = groupId !== null;
+  let phase = 'idle';
 
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const pending = new Map();
@@ -70,18 +75,51 @@ export function spawnAgy(_ctx, {
     if (!pending.delete(entry.id)) return;
     if (prompt === entry) prompt = null;
     clearTimeout(entry.timer);
+    entry.timer = undefined;
     entry.abortListener?.[Symbol.dispose]();
     if (error) entry.reject(error);
     else entry.resolve(result);
   }
 
   function finishClose() {
+    if (phase === 'done') return;
+    phase = 'done';
+    groupActive = false;
     clearTimeout(timer);
+    timer = undefined;
     child.stdin.destroy();
     // A descendant can hold stdout open after agy exits; don't wait for pipe EOF here.
     child.stdout.destroy();
     child.unref();
     resolveClosed();
+  }
+
+  function signalProcess(signal) {
+    if (groupId !== null) {
+      if (!groupActive) return false;
+      try {
+        process.kill(-groupId, signal);
+        return true;
+      } catch (error) {
+        if (error?.code === 'ESRCH') { groupActive = false; return false; }
+        return true;
+      }
+    }
+    if (exited || signal === 0) return false;
+    try { child.kill(signal); return true; } catch { return false; }
+  }
+
+  function scheduleClose(fn, keepAlive = false) {
+    clearTimeout(timer);
+    timer = setTimeout(fn, CLOSE_GRACE_MS);
+    if (!keepAlive) timer.unref();
+  }
+
+  function terminate(signal = 'SIGTERM') {
+    if (phase === 'done') return;
+    phase = signal === 'SIGKILL' ? 'kill' : 'term';
+    if (!signalProcess(signal)) return finishClose();
+    scheduleClose(() => (signal === 'SIGKILL' ? finishClose() : terminate('SIGKILL')), exited && groupActive);
   }
 
   function stop(error) {
@@ -94,19 +132,12 @@ export function spawnAgy(_ctx, {
     // Discard output without breaking agy's writes during its EOF shutdown.
     child.stdout.resume();
     clearTimeout(timer);
-    if (exited) {
-      finishClose();
-      return;
-    }
+    timer = undefined;
+    if (exited) return terminate();
     // Flush a queued session/cancel before escalating from EOF to TERM to KILL.
+    phase = 'eof';
     child.stdin.end();
-    timer = setTimeout(() => {
-      try { child.kill('SIGTERM'); } catch { /* already stopped */ }
-      timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* already stopped */ }
-        timer = setTimeout(finishClose, CLOSE_GRACE_MS).unref();
-      }, CLOSE_GRACE_MS).unref();
-    }, CLOSE_GRACE_MS).unref();
+    scheduleClose(terminate);
   }
 
   function send(message) {
@@ -137,7 +168,10 @@ export function spawnAgy(_ctx, {
   }
 
   function arm(entry) {
-    clearTimeout(entry.timer);
+    if (entry.timer) {
+      entry.timer.refresh();
+      return;
+    }
     entry.timer = setTimeout(() => {
       const error = failure('TIMEOUT');
       if (entry === prompt) interruptPrompt(entry, error);
@@ -283,9 +317,15 @@ export function spawnAgy(_ctx, {
   });
   child.once('exit', () => {
     exited = true;
-    if (closeCause) finishClose();
-    // Allow final stdout bytes to drain, but not indefinitely if another process holds the pipe.
-    else timer = setTimeout(() => stop(failure('TRANSPORT')), CLOSE_GRACE_MS).unref();
+    if (!closeCause) {
+      // Probe right away to record an empty group without dropping buffered stdout frames.
+      signalProcess(0);
+      scheduleClose(() => stop(failure('TRANSPORT')));
+    } else if (phase === 'eof') terminate();
+    else if (phase !== 'done') {
+      if (!signalProcess(0)) finishClose();
+      else timer?.ref();
+    }
   });
   child.stdin.on('error', () => stop(failure('TRANSPORT')));
   child.stdout.on('error', () => stop(failure('TRANSPORT')));

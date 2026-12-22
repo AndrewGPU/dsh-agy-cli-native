@@ -95,30 +95,66 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     ...(model.id === current && metadata ? { reasoning: metadata } : {}),
   }));
 
-  async function setConfigOption(option, value, signal) {
+  let activeModel = configModel(session)?.currentValue ?? session.models?.currentModelId;
+  let initialEffort;
+
+  const modelConfirmed = () => {
+    const option = configModel(session);
+    return activeModel !== undefined && option?.type === 'select' && option.currentValue === activeModel;
+  };
+  const confirmedEffort = value => {
+    const option = configEffort(session);
+    return modelConfirmed() && option?.type === 'select' && option.currentValue === value && choices(option.options).has(value);
+  };
+  const defaultEffort = () => {
+    const option = configEffort(session);
+    return initialEffort !== undefined && modelConfirmed() && option?.type === 'select' &&
+      choices(option.options).has(initialEffort) ? initialEffort : undefined;
+  };
+
+  async function setConfigOption(option, value, signal, expectedModel) {
     const reply = await rpc.request('session/set_config_option', { sessionId, configId: option.id, value }, { signal });
     signal?.throwIfAborted();
     const current = rows(reply?.configOptions).find(row => row?.id === option.id);
     if (current?.type !== 'select' || current.currentValue !== value || !choices(current.options).has(value)) {
       throw error('AGY_CONFIG_REJECTED', 'The local agy CLI did not confirm the requested ACP option.');
     }
+    const reported = configModel(reply)?.currentValue;
+    if (expectedModel !== undefined && reported !== undefined && reported !== expectedModel) {
+      throw error('AGY_CONFIG_REJECTED', 'The local agy CLI reported a different model after updating an ACP option.');
+    }
     session = { ...session, configOptions: reply.configOptions };
   }
 
   async function select(model, reasoningEffort, signal) {
     signal?.throwIfAborted();
+    let modelSwitched = false;
+    const expectedModel = model ?? activeModel;
     if (model !== undefined) {
       if (!modelChoices(session).has(model)) {
         throw error('AGY_MODEL_UNAVAILABLE', 'The requested model is not selectable in the local agy CLI session.');
       }
       const option = configModel(session);
       if (option) {
-        if (option.currentValue !== model) await setConfigOption(option, model, signal);
+        if (option.currentValue !== model) {
+          await setConfigOption(option, model, signal, expectedModel);
+          modelSwitched = true;
+        }
       } else if (session.models?.currentModelId !== model) {
         // Older ACP agents may expose only the legacy model list and setter.
         await rpc.request('session/set_model', { sessionId, modelId: model }, { signal });
         signal?.throwIfAborted();
         session = { ...session, models: { ...session.models, currentModelId: model } };
+      }
+      activeModel = model;
+      if (initialEffort === undefined) {
+        const currentModel = configModel(session);
+        const currentEffort = configEffort(session);
+        if (currentModel?.type === 'select' && currentModel.currentValue === model &&
+            currentEffort?.type === 'select' && text(currentEffort.currentValue) &&
+            choices(currentEffort.options).has(currentEffort.currentValue)) {
+          initialEffort = currentEffort.currentValue;
+        }
       }
     }
     if (reasoningEffort !== undefined) {
@@ -127,9 +163,11 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       if (option?.type !== 'select' || !choices(option.options).has(reasoningEffort)) {
         throw error('AGY_EFFORT_UNAVAILABLE', 'The requested reasoning effort is not selectable in the local agy CLI session.');
       }
-      if (option.currentValue !== reasoningEffort) await setConfigOption(option, reasoningEffort, signal);
+      if (option.currentValue !== reasoningEffort) await setConfigOption(option, reasoningEffort, signal, expectedModel);
     }
+    const selected = modelSwitched ? configModel(session) : undefined;
+    return selected?.type === 'select' && selected.currentValue === model ? reasoning(session) : undefined;
   }
 
-  return { sessionId, capabilities, models, select };
+  return { sessionId, capabilities, models, select, defaultEffort, confirmedEffort };
 }

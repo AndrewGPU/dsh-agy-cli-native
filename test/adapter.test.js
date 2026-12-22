@@ -334,3 +334,165 @@ test('explicit iterator return cancels a pending prompt and releases its session
     assert.deepEqual((await collect(stream())).at(-1), { type: 'finish', reason: { kind: 'stop' } });
   });
 });
+
+test('reuses idle text sessions on explicit effort changes and restores initial effort', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/set_config_option') memo.sets = (memo.sets ?? 0) + 1;
+  if (method === 'session/prompt') {
+    memo.prompts = (memo.prompts ?? 0) + 1;
+    chunk('message', JSON.stringify({ pid: process.pid, prompts: memo.prompts, sets: memo.sets ?? 0, model, effort }));
+    respond({ stopReason: 'end_turn' });
+  }`, async ({ adapter }) => {
+    const send = async (messages, overrides, sessionId = 'reuse') => JSON.parse((await collect(adapter.stream({
+      provider, model: 'fake-pro', sessionId, messages, ...overrides,
+    }))).find(e => e.type === 'text-delta').text);
+    const next = (h, s) => [...h, message('assistant', JSON.stringify(s)), user()];
+    const rebuilt = (prev, cur) => { assert.notEqual(cur.pid, prev.pid); assert.equal(cur.prompts, 1); };
+
+    const h1 = [user()];
+    const s1 = await send(h1);
+    assert.deepEqual({ prompts: s1.prompts, model: s1.model, effort: s1.effort }, { prompts: 1, model: 'fake-pro', effort: 'high' });
+    const h2 = next(h1, s1);
+    const s2 = await send(h2); // undefined -> undefined (no RPC)
+    assert.deepEqual(s2, { ...s1, prompts: 2 });
+    const h3 = next(h2, s2);
+    const s3 = await send(h3, { reasoningEffort: 'max' }); // undefined -> explicit
+    assert.deepEqual(s3, { pid: s1.pid, prompts: 3, sets: s1.sets + 1, model: 'fake-pro', effort: 'max' });
+    const h4 = next(h3, s3);
+    const s4 = await send(h4); // explicit -> undefined (restores high)
+    assert.deepEqual(s4, { pid: s1.pid, prompts: 4, sets: s3.sets + 1, model: 'fake-pro', effort: 'high' });
+    const h5 = next(h4, s4);
+    const s5 = await send(h5, { reasoningEffort: 'high' }); // already at initial (no RPC)
+    assert.deepEqual(s5, { ...s4, prompts: 5 });
+    const h6 = next(h5, s5);
+    const s6 = await send(h6); // same value high -> undefined (no RPC)
+    assert.deepEqual(s6, { ...s5, prompts: 6 });
+
+    // '' and null are not treated as default: they close the parked session and fail selection.
+    await assert.rejects(send(next(h6, s6), { reasoningEffort: '' }), { code: 'AGY_EFFORT_UNAVAILABLE' });
+    assert.throws(() => process.kill(s6.pid, 0), { code: 'ESRCH' });
+    const s7 = await send(next(h6, s6));
+    rebuilt(s6, s7);
+    await assert.rejects(send(next(next(h6, s6), s7), { reasoningEffort: null }), { code: 'AGY_EFFORT_UNAVAILABLE' });
+    assert.throws(() => process.kill(s7.pid, 0), { code: 'ESRCH' });
+    const s8 = await send(next(next(h6, s6), s7));
+    rebuilt(s7, s8);
+    const hAux = next(next(next(h6, s6), s7), s8);
+    rebuilt(s8, await send(hAux, { reasoningEffort: 'max', purpose: 'aux' }));
+    const hFork = [...h6, message('assistant', 'edited'), user()];
+    const sFork = await send(hFork, { reasoningEffort: 'max' });
+    rebuilt(s8, sFork);
+    const hModel = next(hFork, sFork);
+    const sModel = await send(hModel, { model: 'fake-fast', reasoningEffort: 'low' });
+    rebuilt(sFork, sModel);
+    rebuilt(sModel, await send(next(hModel, sModel), { model: 'fake-fast', reasoningEffort: 'low', toolHistory: 'none' }));
+
+    // First turn explicit -> second turn undefined restores CLI-reported initial effort.
+    const e1 = await send([user()], { reasoningEffort: 'max' }, 'explicit-first');
+    assert.deepEqual({ model: e1.model, effort: e1.effort }, { model: 'fake-pro', effort: 'max' });
+    const e2 = await send(next([user()], e1), {}, 'explicit-first');
+    assert.deepEqual(e2, { pid: e1.pid, prompts: 2, sets: e1.sets + 1, model: 'fake-pro', effort: 'high' });
+  });
+});
+
+test('guards explicit effort failures and cold-restarts safely when restore cannot be confirmed', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/set_config_option' && params.configId === 'thought_level' && memo.prompts) {
+    if (memo.mode === 'reject' || (memo.mode === 'restore-reject' && params.value === 'high')) { respond({}); continue; }
+    if (memo.mode === 'restore-rpc-error' && params.value === 'high') { send({ id, error: { code: -32000, message: 'denied' } }); continue; }
+    if (memo.mode === 'restore-transport' && params.value === 'high') process.exit(1);
+    effort = params.value;
+    const options = config();
+    if (memo.mode === 'mismatch' || (memo.mode === 'restore-mismatch' && params.value === 'high')) options[0].currentValue = 'fake-fast';
+    if (memo.mode === 'restore-drop' && params.value === 'max') options[1].options = [{ value: 'max', name: 'Max' }];
+    const omitModel = memo.mode === 'nomodel' || (memo.mode === 'restore-nomodel' && params.value === 'high');
+    respond({ configOptions: omitModel ? [options[1]] : options });
+    continue;
+  }
+  if (method === 'session/prompt') {
+    memo.mode = params.prompt.at(-1)?.text;
+    memo.prompts = (memo.prompts ?? 0) + 1;
+    chunk('message', JSON.stringify({ pid: process.pid, prompts: memo.prompts, model, effort }));
+    respond({ stopReason: 'end_turn' });
+  }`, async ({ adapter }) => {
+    const send = async (messages, overrides, sessionId = 'effort-guard') => JSON.parse((await collect(adapter.stream({
+      provider, model: 'fake-pro', sessionId, messages, ...overrides,
+    }))).find(e => e.type === 'text-delta').text);
+    const next = (h, s) => [...h, message('assistant', JSON.stringify(s)), user('next')];
+
+    for (const mode of ['reject', 'mismatch']) {
+      const h1 = [user(mode)];
+      const first = await send(h1, { reasoningEffort: 'high' });
+      const h2 = next(h1, first);
+      await assert.rejects(send(h2, { reasoningEffort: 'max' }), { code: 'AGY_CONFIG_REJECTED' });
+      assert.throws(() => process.kill(first.pid, 0), { code: 'ESRCH' });
+      const after = await send(h2, { reasoningEffort: 'high' });
+      assert.notEqual(after.pid, first.pid);
+      assert.equal(after.prompts, 1);
+    }
+
+    const hNoModel = [user('nomodel')];
+    const n1 = await send(hNoModel, { reasoningEffort: 'high' });
+    assert.deepEqual(await send(next(hNoModel, n1), { reasoningEffort: 'max' }),
+      { pid: n1.pid, prompts: 2, model: 'fake-pro', effort: 'max' });
+
+    for (const mode of ['restore-reject', 'restore-rpc-error', 'restore-mismatch', 'restore-nomodel']) {
+      const h1 = [user(mode)];
+      const r1 = await send(h1, { reasoningEffort: 'max' }, mode);
+      const r2 = await send(next(h1, r1), {}, mode);
+      assert.throws(() => process.kill(r1.pid, 0), { code: 'ESRCH' });
+      assert.notEqual(r2.pid, r1.pid);
+      assert.deepEqual({ prompts: r2.prompts, model: r2.model, effort: r2.effort }, { prompts: 1, model: 'fake-pro', effort: 'high' });
+    }
+
+    const hd1 = [user('restore-drop')];
+    const d1 = await send(hd1, {}, 'restore-drop');
+    const hd2 = [...hd1, message('assistant', JSON.stringify(d1)), user('restore-drop')];
+    const d2 = await send(hd2, { reasoningEffort: 'max' }, 'restore-drop');
+    assert.equal(d2.pid, d1.pid);
+    const d3 = await send(next(hd2, d2), {}, 'restore-drop');
+    assert.throws(() => process.kill(d1.pid, 0), { code: 'ESRCH' });
+    assert.notEqual(d3.pid, d1.pid);
+    assert.deepEqual({ prompts: d3.prompts, model: d3.model, effort: d3.effort }, { prompts: 1, model: 'fake-pro', effort: 'high' });
+
+    const hTx = [user('restore-transport')];
+    const t1 = await send(hTx, { reasoningEffort: 'max' }, 'restore-transport');
+    await assert.rejects(send(next(hTx, t1), {}, 'restore-transport'), { code: 'TRANSPORT' });
+  });
+});
+
+test('updates catalog reasoning from confirmed model setter only', fakeCliTest, async () => {
+  const events = [];
+  let throwOnEmit = true;
+  const ctx = { emit(event, name) { events.push([event, name]); if (throwOnEmit) throw new Error('listener error'); } };
+  await withPeer(`if (method === 'session/set_config_option') memo.sets = (memo.sets ?? 0) + 1;
+  if (method === 'session/prompt') { chunk('message', String(memo.sets ?? 0)); respond({ stopReason: 'end_turn' }); }`,
+  async ({ adapter, stream }) => {
+    const initial = await adapter.listModels();
+    assert.deepEqual(initial[0].reasoning.efforts.map(e => e.id), ['low']);
+    assert.equal(initial[1].reasoning, undefined);
+    assert.deepEqual(events, []);
+
+    const first = await collect(stream('hi', { model: 'fake-pro' }));
+    assert.equal(first.find(e => e.type === 'text-delta').text, '1');
+    assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    assert.deepEqual(events, [['llm/models-updated', provider]]);
+    assert.deepEqual((await adapter.resolveModel(provider, 'fake-pro')).reasoning.efforts.map(e => e.id), ['high', 'max']);
+
+    throwOnEmit = false;
+    await collect(stream('again', { model: 'fake-pro' }));
+    assert.equal(events.length, 1);
+    assert.equal((await adapter.refreshCatalog())[1].reasoning, undefined);
+  }, ctx);
+
+  await withPeer(`if (method === 'session/new') {
+    respond({ sessionId, models: { currentModelId: 'm1', availableModels: [{ modelId: 'm1', name: 'M1' }, { modelId: 'm2', name: 'M2' }] },
+      configOptions: [{ id: 'thought_level', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }] });
+    continue;
+  }
+  if (method === 'session/set_model') { respond({}); continue; }
+  if (method === 'session/prompt') respond({ stopReason: 'end_turn' });`, async ({ adapter, stream }) => {
+    await adapter.listModels();
+    assert.deepEqual(await collect(stream('t', { model: 'm2' })), [{ type: 'finish', reason: { kind: 'stop' } }]);
+    assert.equal((await adapter.resolveModel(provider, 'm2')).reasoning, undefined);
+    assert.equal(events.length, 1);
+  }, ctx);
+});

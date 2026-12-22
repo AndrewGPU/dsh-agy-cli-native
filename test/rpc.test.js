@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { getEventListeners } from 'node:events';
 import { mkdtemp, readFile, realpath, rm, rmdir, symlink, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -174,3 +175,75 @@ for (const interrupt of ['abort', 'timeout']) {
     await assert.rejects(rpc.request('test/barrier'), { code: 'CLOSED' });
   });
 }
+
+test('close terminates lingering same-group descendants without harming other groups or hanging', posix, async (t) => {
+  const outsider = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 10000)'], {
+    detached: true, stdio: 'ignore',
+  });
+  t.after(() => { try { process.kill(-outsider.pid, 'SIGKILL'); } catch {} });
+  const rpcUrl = new URL('../rpc.js', import.meta.url).href;
+  const grandCode = 'process.on("SIGTERM", () => {}); setTimeout(() => process.exit(0), 10000); require("node:fs").writeSync(3, "ready");';
+  const parentCode = `
+    const { spawn } = require('node:child_process');
+    const grand = spawn(process.execPath, ['-e', ${JSON.stringify(grandCode)}], {
+      stdio: ['ignore', 'inherit', 'ignore', 'pipe'],
+    });
+    grand.stdio[3].once('data', () => {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { grandPid: grand.pid } }) + '\\n', () => process.exit(1));
+    });
+  `;
+  const result = await new Promise((resolve, reject) => {
+    const driver = spawn(process.execPath, ['--input-type=module', '-e', `
+      import { spawnAgy } from ${JSON.stringify(rpcUrl)};
+      const rpc = spawnAgy({}, { binary: process.execPath, args: ['-e', ${JSON.stringify(parentCode)}] });
+      const { grandPid } = await rpc.request('test/grandchild');
+      await rpc.close();
+      await rpc.close();
+      console.log(JSON.stringify({ settled: true, grandPid }));
+    `], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    driver.stdout.on('data', chunk => { stdout += chunk; });
+    driver.stderr.on('data', chunk => { stderr += chunk; });
+    driver.on('error', reject);
+    driver.on('exit', (code, signal) => resolve({ code, signal, stdout, stderr }));
+  });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.signal, null);
+  const { settled, grandPid } = JSON.parse(result.stdout.trim());
+  t.after(() => { try { process.kill(grandPid, 'SIGKILL'); } catch {} });
+  assert.equal(settled, true);
+  assert.throws(() => process.kill(grandPid, 0), { code: 'ESRCH' });
+  assert.doesNotThrow(() => process.kill(outsider.pid, 0));
+});
+
+test('prompt idle timer refreshes on session/update deltas and still times out once idle', { timeout: 5000 }, async (t) => {
+  const rpc = spawnAgy({}, {
+    binary: process.execPath,
+    args: ['-e', `
+      const { createInterface } = require('node:readline');
+      const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n');
+      createInterface({ input: process.stdin }).on('line', line => {
+        const { id, method, params } = JSON.parse(line);
+        if (method !== 'session/prompt') return send({ id, result: {} });
+        let count = 0;
+        const iv = setInterval(() => {
+          send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } } } });
+          if (++count === 4) {
+            clearInterval(iv);
+            if (params.sessionId === 'keepalive') send({ id, result: { ok: true, count } });
+          }
+        }, 50);
+      });
+    `],
+  });
+  t.after(() => rpc.close());
+  await rpc.request('test/barrier'); // Exclude Node startup time from the short timeout.
+  const updates = [];
+  assert.deepEqual(await rpc.request('session/prompt', { sessionId: 'keepalive' }, {
+    timeoutMs: 120, onUpdate: p => updates.push(p),
+  }), { ok: true, count: 4 });
+  assert.equal(updates.length, 4);
+  await assert.rejects(rpc.request('session/prompt', { sessionId: 'stall-after-deltas' }, { timeoutMs: 120 }), { code: 'TIMEOUT' });
+  assert.equal(rpc.closed, true);
+});

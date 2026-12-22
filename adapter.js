@@ -224,6 +224,15 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
     return waitFor(openSession(entry.rpc, { cwd: entry.cwd, signal, mcpServers }), signal);
   }
 
+  function updateCatalogReasoning(cached, model, reasoning) {
+    if (!cached || !reasoning || disposed || cache !== cached || cached.expires <= Date.now()) return;
+    const row = cached.models.find(item => item.id === model);
+    if (!row || isDeepStrictEqual(row.reasoning, reasoning)) return;
+    row.reasoning = reasoning;
+    try { ctx.emit?.('llm/models-updated', PROVIDER); }
+    catch { /* Notification failures must not interrupt streaming. */ }
+  }
+
   function invalidateCatalog() {
     cache = undefined;
     const stale = loading;
@@ -292,9 +301,22 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
         tools: options.tools ?? [], toolHistory: options.toolHistory });
       const request = context && { context, options: { ...options, tools: settings.tools } };
       let skip = 0;
+      let updateEffort = false;
+      let restoring = false;
+      let targetEffort;
       if (entry) {
-        if (!entry.rpc.closed && isDeepStrictEqual(entry.settings, settings)) {
-          skip = prefixLength(messages, entry.previous);
+        if (!entry.rpc.closed) {
+          const sameSettings = isDeepStrictEqual(entry.settings, settings);
+          restoring = !sameSettings && settings.effort === undefined;
+          targetEffort = nonempty(settings.effort) ? settings.effort
+            : restoring ? entry.session?.defaultEffort?.() : undefined;
+          const canUpdateEffort = !sameSettings && key !== undefined && !entry.bridge &&
+            !settings.tools.length && nonempty(targetEffort) &&
+            isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
+          if (sameSettings || canUpdateEffort) {
+            skip = prefixLength(messages, entry.previous);
+            updateEffort = Boolean(skip) && canUpdateEffort;
+          }
         }
         if (!skip) {
           await close(entry);
@@ -302,11 +324,31 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
         }
       }
       if (!entry) entry = await newEntry(key, signal, settings.tools);
-      const scoped = AbortSignal.any([signal, entry.controller.signal]);
+      let scoped = AbortSignal.any([signal, entry.controller.signal]);
+      if (updateEffort) {
+        try {
+          await waitFor(entry.session.select(undefined, targetEffort, scoped), scoped);
+          if (restoring && !entry.session.confirmedEffort?.(targetEffort)) throw failure('AGY_CONFIG_REJECTED');
+          ensureRunning(scoped);
+          entry.settings = settings;
+        } catch (error) {
+          ensureRunning(scoped);
+          if (!restoring || entry.rpc.closed ||
+              !['AGY_CONFIG_REJECTED', 'AGY_EFFORT_UNAVAILABLE', 'RPC_REJECTED'].includes(error?.code)) throw error;
+          await close(entry);
+          entry = undefined;
+          entry = await newEntry(key, signal, settings.tools);
+          scoped = AbortSignal.any([signal, entry.controller.signal]);
+          skip = 0;
+        }
+      }
       if (!skip) {
         entry.session = await startSession(entry, scoped, request);
-        await waitFor(entry.session.select(settings.model, settings.effort, scoped), scoped);
+        const cached = cache;
+        const reasoning = await waitFor(entry.session.select(settings.model, settings.effort, scoped), scoped);
+        ensureRunning(scoped);
         entry.settings = settings;
+        updateCatalogReasoning(cached, settings.model, reasoning);
       }
       ensureRunning(scoped);
       const { sessionId, capabilities } = entry.session;
