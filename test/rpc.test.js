@@ -7,6 +7,7 @@ import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { spawnAgy } from '../rpc.js';
+import { openSession } from '../models.js';
 
 const fixture = fileURLToPath(new URL('../fixtures/agy.mjs', import.meta.url));
 const secret = 'fake-secret-never-forward-this';
@@ -50,15 +51,30 @@ const update = (sessionId, text) => ({
   sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
 });
 
-test('defaults launch agy with ACP stdio and no inherited API key', posix, async (t) => {
+test('defaults launch agy with privacy flag and no inherited API key', posix, async (t) => {
   const { rpc, cwd } = await start(t, { useDefaultBinary: true });
   assert.deepEqual(await rpc.request('test/inspect'), {
-    cwd, args: ['acp', '--stdio', '--disable-telemetry', '--sandbox'], secretPresent: false,
+    cwd, args: ['acp', '--stdio', '--disable-telemetry', '--sandbox',
+      '--override_user_agent_name', 'antigravity/hub'], secretPresent: false,
   });
   assert.equal(rpc.closed, false);
   await rpc.close();
   assert.equal(rpc.closed, true);
   await rpc.close();
+});
+
+test('ACP handshake declares only a fixed privacy client label', posix, async (t) => {
+  const { rpc, cwd } = await start(t);
+  const sent = [];
+  const adapter = { request(method, params, options) {
+    sent.push({ method, params });
+    return rpc.request(method, params, options);
+  } };
+  await openSession(adapter, { cwd });
+  assert.deepEqual(sent[0], { method: 'initialize', params: {
+    protocolVersion: 1, clientCapabilities: {},
+    clientInfo: { name: 'antigravity/hub', version: '2.42.0' },
+  } });
 });
 
 test('close keeps draining stdout while agy flushes after stdin EOF', { timeout: 5000 }, async (t) => {

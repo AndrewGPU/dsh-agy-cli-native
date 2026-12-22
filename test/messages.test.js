@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildPrompt, prefixLength, snapshot } from '../messages.js';
+import { buildPrompt, prefixLength, prepareHistory, snapshot, snapshotPrepared } from '../messages.js';
 
 const text = text => ({ type: 'text', text });
 const user = (...content) => ({ role: 'user', content });
@@ -97,4 +97,28 @@ test('replays projected file handles, tool history and checkpoint text without r
     assert.ok(replay.includes(expected), expected);
   }
   assert.ok(!replay.includes('synthetic private reasoning'));
+});
+
+test('prefix reuse checks every input and trailing role without caching mutable messages', () => {
+  const first = user(text('before'));
+  const last = user(text('request'));
+  const messages = [first, last];
+  const previous = snapshot(messages, 'answer');
+  const replay = [...messages, { role: 'assistant', content: [text('answer')] }, user(text('next'))];
+  assert.equal(prefixLength(replay, previous), 3);
+  const prepared = prepareHistory(replay, previous);
+  assert.equal(prepared.length, 3);
+  assert.deepEqual(snapshotPrepared(prepared, 'next answer'), snapshot(replay, 'next answer'));
+  assert.equal(snapshotPrepared({}, 'next answer'), undefined);
+  first.content[0].text = 'changed';
+  assert.equal(prefixLength(replay, previous), 0);
+  first.content[0].text = 'before';
+  replay[2].content[0].text = 'different';
+  assert.equal(prefixLength(replay, previous), 0);
+  replay[2].content[0].text = 'answer';
+  replay[3].role = 'tool';
+  assert.equal(prefixLength(replay, previous), 0);
+  replay[3].role = 'user';
+  first.content.push({ type: 'tool-call', id: 'bad' });
+  assert.equal(prefixLength(replay, previous), 0);
 });

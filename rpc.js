@@ -4,6 +4,10 @@ import { addAbortListener } from 'node:events';
 const MAX_FRAME = 24 * 1024 * 1024;
 const MAX_PENDING = 64;
 const CLOSE_GRACE_MS = 250;
+// This official ACP flag overrides only the user-agent *name*, not the full HTTP UA.
+const USER_AGENT_NAME = 'antigravity/hub';
+const DEFAULT_ARGS = ['acp', '--stdio', '--disable-telemetry', '--sandbox',
+  '--override_user_agent_name', USER_AGENT_NAME];
 const ERRORS = {
   NOT_FOUND: 'Agy executable or working directory not found',
   SPAWN_FAILED: 'Could not launch Agy',
@@ -41,7 +45,7 @@ function childEnvironment() {
 }
 
 export function spawnAgy(_ctx, {
-  binary = 'agy', cwd, args = ['acp', '--stdio', '--disable-telemetry', '--sandbox'], permission,
+  binary = 'agy', cwd, args = DEFAULT_ARGS, permission,
 } = {}) {
   const detached = process.platform !== 'win32';
   let child;

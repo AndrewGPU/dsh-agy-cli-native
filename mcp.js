@@ -122,10 +122,15 @@ function isDeclaredNow(tools, context, name) {
 // agy 1.6.2 adds top-level toolSummary in ACP but not in the MCP arguments.
 // Do not discard a field the host declared, or accept mismatched ACP fields.
 function acpArguments(update, tool) {
-  if (!record(update.rawInput) || !record(update.args) || !isDeepStrictEqual(update.rawInput, update.args)) return;
-  const args = { ...update.rawInput };
-  if (typeof args.toolSummary === 'string' && !own(tool.inputSchema.properties ?? {}, 'toolSummary')) delete args.toolSummary;
-  return args;
+  if (!record(update)) return null;
+  const raw = own(update, 'rawInput');
+  const args = own(update, 'args');
+  if ((raw && !record(update.rawInput)) || (args && !record(update.args)) ||
+      (raw && args && !isDeepStrictEqual(update.rawInput, update.args))) return null;
+  if (!raw && !args) return undefined;
+  const result = { ...(raw ? update.rawInput : update.args) };
+  if (typeof result.toolSummary === 'string' && !own(tool.inputSchema.properties ?? {}, 'toolSummary')) delete result.toolSummary;
+  return result;
 }
 
 function error(code, message) { return { error: { code, message } }; }
@@ -135,7 +140,8 @@ function failure(text = 'The host tool failed or was denied.') {
 async function modelContent(result, ctx, signal) {
   // This is the authoritative ToolExecutionResult, not ToolResultMessage
   // (the latter has an optional error flag in history).
-  if (result?.isError !== false || !Array.isArray(result.content)) return failure();
+  if (typeof result?.isError !== 'boolean' || !Array.isArray(result.content)) return failure();
+  const failed = result.isError;
   const content = [];
   let remaining = RESULT_LIMIT - 1024; // Reserve the MCP result envelope.
   let images = 0;
@@ -143,9 +149,10 @@ async function modelContent(result, ctx, signal) {
     signal.throwIfAborted();
     let item;
     if (part?.type === 'text' && typeof part.text === 'string') {
+      if (failed && !part.text) continue;
       if (part.text.length > remaining) return failure('The host tool result exceeds the bridge limit.');
       item = { type: 'text', text: part.text };
-    } else if (part?.type === 'image') {
+    } else if (!failed && part?.type === 'image') {
       const maxImageBytes = Math.min(IMAGE_LIMIT, Math.floor(Math.max(0, remaining - 128) / 4) * 3);
       if (part.offloaded !== true && ++images <= MAX_RESULT_IMAGES && maxImageBytes > 0) {
         const ref = part.attachment;
@@ -175,6 +182,7 @@ async function modelContent(result, ctx, signal) {
       content.push(item);
     }
   }
+  if (failed) return content.length ? { isError: true, content } : failure();
   return { content };
 }
 
@@ -307,11 +315,23 @@ export async function createBridge(ctx, toolContext) {
     const current = lease;
     if (!live(current) || !current.acpSessionId || params?.sessionId !== current.acpSessionId) return false;
     const update = params.update;
-    if (!string(update?.toolCallId) || !TOOL_STATES.has(update.status)) return false;
+    if (!string(update?.toolCallId) ||
+        (update.status !== undefined && !TOOL_STATES.has(update.status))) return false;
     const id = update.toolCallId;
     const previous = current.seen.get(id);
     if (update.sessionUpdate === 'tool_call_update') {
-      if (!previous || update.name !== previous.wireName) return false;
+      // ACP updates are patches: name and status need not be repeated. A
+      // supplied name still has to match the witnessed, scoped tool.
+      if (!previous) return false;
+      const args = acpArguments(update, previous.tool);
+      if ((update.name !== undefined && update.name !== previous.wireName) || args === null ||
+          (args !== undefined && previous.args !== undefined && !isDeepStrictEqual(args, previous.args))) {
+        previous.finished = true;
+        previous.grant = undefined;
+        previous.inflight?.abort();
+        return false;
+      }
+      if (previous.args === undefined && args !== undefined) previous.args = structuredClone(args);
       if (update.status === 'completed' || update.status === 'failed') {
         previous.finished = true;
         previous.grant = undefined;
@@ -320,12 +340,12 @@ export async function createBridge(ctx, toolContext) {
       return true;
     }
     if (update.sessionUpdate !== 'tool_call' || previous || current.seen.size >= MAX_TOOL_CALLS ||
-        (update.status !== 'pending' && update.status !== 'in_progress')) return false;
+        (update.status !== undefined && update.status !== 'pending' && update.status !== 'in_progress')) return false;
     const tool = current.wireTools.get(update.name);
     if (!tool || !available(current, tool.name)) return false;
     const args = acpArguments(update, tool);
-    if (!args) return false;
-    current.seen.set(id, { tool, wireName: update.name, args: structuredClone(args) });
+    if (args === null) return false;
+    current.seen.set(id, { tool, wireName: update.name, args: args && structuredClone(args) });
     return true;
   }
 
@@ -333,9 +353,15 @@ export async function createBridge(ctx, toolContext) {
     const current = lease;
     if (!live(current) || !current.acpSessionId || params?.sessionId !== current.acpSessionId) return;
     const call = params.toolCall;
-    const pending = current.seen.get(call?.toolCallId);
-    if (!pending || pending.finished || pending.asked || call.name !== pending.wireName || call.status !== 'pending' ||
-        !isDeepStrictEqual(acpArguments(call, pending.tool), pending.args) ||
+    if (!string(call?.toolCallId) ||
+        (call.sessionUpdate !== undefined && call.sessionUpdate !== 'tool_call') ||
+        (call.status !== undefined && call.status !== 'pending')) return;
+    const pending = current.seen.get(call.toolCallId);
+    if (!pending) return; // Permission alone is not a witnessed tool call.
+    const args = acpArguments(call, pending.tool);
+    if (pending.finished || pending.asked || pending.args === undefined ||
+        (call.name !== undefined && call.name !== pending.wireName) || args === null ||
+        (args !== undefined && !isDeepStrictEqual(args, pending.args)) ||
         !available(current, pending.tool.name)) return;
     pending.asked = true;
     if (!Array.isArray(params.options)) return;

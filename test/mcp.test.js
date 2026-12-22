@@ -121,6 +121,7 @@ test('MCP fails closed across request identities, sessions, and untrusted wire c
     assert.equal(f.permission(update), undefined);
   }
   assert.equal(f.observe(toolCall, 'acp-b'), false);
+  assert.equal(f.permission({ ...toolCall, name: 'mcp_host_tools_allowed' }), undefined);
   assert.equal(f.permission(toolCall), undefined, 'permission alone is not a witnessed tool call');
   assert.equal(f.observe({ ...toolCall, status: 'in_progress' }), true);
   assert.equal(f.observe({ ...toolCall, sessionUpdate: 'tool_call_update' }), true);
@@ -142,6 +143,72 @@ test('MCP fails closed across request identities, sessions, and untrusted wire c
   f.bridge.bind(f.options, 'acp-a');
   assert.deepEqual(await f.list(), []);
   assert.equal(f.calls.length, 0);
+});
+
+test('ACP tool updates are patches but remain bound to a witnessed tool', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const initial = f.makeCall();
+  delete initial.status;
+  assert.equal(f.observe({ ...initial, status: null }), false, 'an explicit invalid status is not omission');
+  assert.equal(f.observe(initial), true, 'ACP tool_call status may be omitted');
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: initial.toolCallId }), true);
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: initial.toolCallId,
+    status: null }), false, 'an explicit invalid update status remains denied');
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: 'unknown' }), false);
+  assert.deepEqual(f.permission({ ...initial, status: 'pending' }), { outcome: { outcome: 'selected', optionId: 'yes' } });
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
+  const terminal = f.authorize();
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: terminal.toolCallId,
+    status: 'completed' }), true);
+  assert.equal((await f.call()).isError, true, 'terminal patch revokes the grant');
+  const conflict = f.authorize();
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: conflict.toolCallId,
+    name: 'mcp_other_allowed' }), false, 'a conflicting name revokes the grant');
+  assert.equal((await f.call()).isError, true);
+  assert.equal(f.calls.length, 1);
+});
+
+test('ACP partial call and permission payloads authorize only matching scoped arguments', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const event = f.makeCall();
+  delete event.args;
+  delete event.status;
+  assert.equal(f.observe(event), true);
+  assert.deepEqual(f.permission({ toolCallId: event.toolCallId, name: event.name }),
+    { outcome: { outcome: 'selected', optionId: 'yes' } });
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
+  const partial = f.makeCall();
+  delete partial.args;
+  delete partial.rawInput;
+  assert.equal(f.observe(partial), true);
+  assert.equal(f.permission({ toolCallId: partial.toolCallId, name: partial.name }), undefined,
+    'neither channel supplied arguments');
+  assert.equal(f.permission({ toolCallId: partial.toolCallId, name: partial.name,
+    args: { n: 1, toolSummary: 'Run echo' } }), undefined, 'permission cannot supply unwitnessed arguments');
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: partial.toolCallId,
+    rawInput: { n: 1, toolSummary: 'Run echo' } }), true);
+  assert.equal(f.permission({ toolCallId: partial.toolCallId, name: partial.name, args: { n: 2 } }), undefined);
+  assert.deepEqual(f.permission({ toolCallId: partial.toolCallId, name: partial.name,
+    args: { n: 1, toolSummary: 'Run echo' } }), { outcome: { outcome: 'selected', optionId: 'yes' } });
+  assert.equal((await f.call('allowed', undefined, { n: 2 })).isError, true);
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
+  assert.equal((await f.call()).isError, true);
+  const patched = f.makeCall();
+  delete patched.args;
+  delete patched.rawInput;
+  assert.equal(f.observe(patched), true);
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: patched.toolCallId,
+    rawInput: { n: 1, toolSummary: 'Run echo' } }), true);
+  assert.deepEqual(f.permission({ toolCallId: patched.toolCallId }),
+    { outcome: { outcome: 'selected', optionId: 'yes' } });
+  assert.equal(f.observe({ sessionUpdate: 'tool_call_update', toolCallId: patched.toolCallId,
+    args: { n: 2 } }), false, 'conflicting argument patch revokes a grant');
+  assert.equal((await f.call()).isError, true);
+  assert.equal(f.calls.length, 2);
 });
 
 test('MCP preserves the legacy scoped gate, never falling back from an invalid ToolStep', deadline, async t => {

@@ -136,17 +136,25 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
 }
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const preparedMarker = Symbol('validated history input');
+
+function updateInputHash(hash, message) {
+  const { role, content } = message ?? {};
+  if (role !== 'system' && role !== 'developer' && role !== 'user' && role !== 'assistant') return false;
+  if (!Array.isArray(content)) return false;
+  for (const block of content) {
+    if (block?.type !== 'text' && block?.type !== 'reasoning' && block?.type !== 'thinking'
+        && block?.type !== 'image' && block?.type !== 'file') return false;
+  }
+  // A request-only user input may acquire an ID on persistence. Compare all
+  // model-facing content, not IDs, provider metadata or object identity.
+  hash.update(JSON.stringify([role, content])).update('\n');
+  return true;
+}
 
 function inputDigest(messages, count) {
   const hash = createHash('sha256');
-  for (let i = 0; i < count; i++) {
-    const { role, content } = messages[i] ?? {};
-    if (!['system', 'developer', 'user', 'assistant'].includes(role) || !Array.isArray(content)
-        || content.some(block => !['text', 'reasoning', 'thinking', 'image', 'file'].includes(block?.type))) return;
-    // A request-only user input may acquire an ID on persistence. Compare all
-    // model-facing content, not IDs, provider metadata or object identity.
-    hash.update(JSON.stringify([role, content])).update('\n');
-  }
+  for (let i = 0; i < count; i++) if (!updateInputHash(hash, messages[i])) return;
   return hash.digest('hex');
 }
 
@@ -158,19 +166,36 @@ export function snapshot(messages, assistantText) {
   if (input) return Object.freeze({ count: messages.length, input, output: digest(assistantText) });
 }
 
-/** Skip the verified input and the assistant response already in the ACP session. */
-export function prefixLength(messages, previous) {
+/** Complete the next snapshot from a validated input digest, without rescanning it. */
+export function snapshotPrepared(prepared, assistantText) {
+  if (prepared?.[preparedMarker] !== true || typeof assistantText !== 'string' || !assistantText.length) return;
+  return Object.freeze({ count: prepared.count, input: prepared.input, output: digest(assistantText) });
+}
+
+/** Validate an existing session and hash the new full input in one pass. */
+export function prepareHistory(messages, previous) {
   const count = previous?.count;
   if (!Array.isArray(messages) || !Number.isSafeInteger(count) || count < 1 || messages.length <= count + 1
-      || typeof previous.input !== 'string' || typeof previous.output !== 'string') return 0;
+      || typeof previous.input !== 'string' || typeof previous.output !== 'string'
+      || messages[count - 1]?.role !== 'user') return;
   const assistant = messages[count];
-  if (messages[count - 1]?.role !== 'user' || assistant?.role !== 'assistant'
-      || !Array.isArray(assistant.content) || messages.slice(count + 1).some(message => message?.role !== 'user')) return 0;
-  const output = [];
+  if (assistant?.role !== 'assistant' || !Array.isArray(assistant.content)) return;
+  for (let i = count + 1; i < messages.length; i++) if (messages[i]?.role !== 'user') return;
+  const parts = [];
   for (const block of assistant.content) {
     if (block?.type === 'reasoning' || block?.type === 'thinking') continue;
-    if (block?.type !== 'text' || typeof block.text !== 'string') return 0;
-    output.push(block.text);
+    if (block?.type !== 'text' || typeof block.text !== 'string') return;
+    parts.push(block.text);
   }
-  return digest(output.join('')) === previous.output && inputDigest(messages, count) === previous.input ? count + 1 : 0;
+  if (digest(parts.join('')) !== previous.output) return;
+  const hash = createHash('sha256');
+  for (let i = 0; i < count; i++) if (!updateInputHash(hash, messages[i])) return;
+  if (hash.copy().digest('hex') !== previous.input) return;
+  for (let i = count; i < messages.length; i++) if (!updateInputHash(hash, messages[i])) return;
+  return Object.freeze({ length: count + 1, count: messages.length, input: hash.digest('hex'), [preparedMarker]: true });
+}
+
+/** Skip the verified input and the assistant response already in the ACP session. */
+export function prefixLength(messages, previous) {
+  return prepareHistory(messages, previous)?.length ?? 0;
 }

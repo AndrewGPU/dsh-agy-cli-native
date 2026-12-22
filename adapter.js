@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { spawnAgy } from './rpc.js';
-import { buildPrompt, prefixLength, snapshot } from './messages.js';
+import { buildPrompt, prepareHistory, snapshot, snapshotPrepared } from './messages.js';
 import { openSession } from './models.js';
 import { captureToolContext, createBridge } from './mcp.js';
 
@@ -13,6 +13,9 @@ const IDLE_TIMEOUT_MS = 600_000;
 const MAX_PROCESSES = 8;
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
 const MAX_OUTPUT_CHUNKS = 32_768;
+// Preserve small-stream deltas and the first token; batch only a backlog of
+// same-kind updates when the consumer cannot keep up with a dense peer.
+const OUTPUT_BATCH_BACKLOG = 64;
 const RETRY_POLICY = Object.freeze({
   mode: 'normal', maxRetries: 0, retryableCodes: Object.freeze(['TRANSPORT']),
   initialDelayMs: 500, maxDelayMs: 500, jitterRatio: 0,
@@ -354,8 +357,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     let committed = false;
     let terminal;
     let streamError;
+    let offInbox;
     const release = () => { if (activeKeys.get(key) === signal) activeKeys.delete(key); };
     const onAbort = () => {
+      try { offInbox?.(); } catch { /* advisory subscription */ }
+      offInbox = undefined;
       if (entry) void close(entry).catch(() => {}).finally(release);
     };
     signal.addEventListener('abort', onAbort, { once: true });
@@ -382,6 +388,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         tools: options.tools ?? [], toolHistory: options.toolHistory });
       const request = context && { context, options: { ...options, tools: settings.tools } };
       let skip = 0;
+      let preparedHistory;
       let updateEffort = false;
       let restoring = false;
       let targetEffort;
@@ -395,7 +402,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             !settings.tools.length && nonempty(targetEffort) &&
             isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
           if (sameSettings || canUpdateEffort) {
-            skip = prefixLength(messages, entry.previous);
+            preparedHistory = prepareHistory(messages, entry.previous);
+            skip = preparedHistory?.length ?? 0;
             updateEffort = Boolean(skip) && canUpdateEffort;
           }
         }
@@ -421,6 +429,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           entry = await newEntry(key, backend, signal, settings);
           scoped = AbortSignal.any([signal, entry.controller.signal]);
           skip = 0;
+          preparedHistory = undefined;
         }
       }
       if (!skip) {
@@ -436,19 +445,41 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       }), scoped);
       checkLive(scoped);
       if (!prompt.length) throw failure('AGY_INVALID_REQUEST');
+      if (entry.bridge) prompt.unshift({ type: 'text', text:
+        `For this turn, use only tools from MCP server ${entry.bridge.server.name}. Do not use built-in tools. If a needed tool is unavailable, report that instead of using another tool.\n\n` });
       bindBridge(entry, request, scoped, sessionId);
 
       const queue = [];
+      const visible = [];
       let wake;
       let response;
       let done = false;
+      let steering = false;
+      let toolActivity = false;
+      let hasVisibleText = false;
+      let pendingSteer;
+      const promptController = new AbortController();
       let size = 0;
       let chunks = 0;
       const notify = () => wake?.();
+      // A host next-step message stays in the inbox. Once visible text has
+      // reached the host, end this ACP prompt only before any tool activity;
+      // the host's next step consumes the message after a normal finish.
+      const agent = key === undefined ? undefined : context?.agent ?? ctx.get?.('agents')?.get?.(key);
+      if (agent && agent.session?.id === key && Array.isArray(agent.inbox?.nextStep) && typeof ctx.on === 'function') {
+        offInbox = ctx.on('agent/inbox/inserted', ({ agent: owner, message } = {}) => {
+          if (owner !== agent || message?.source?.kind !== 'user' ||
+              !agent.inbox.nextStep.includes(message) || toolActivity || done || steering || scoped.aborted) return;
+          pendingSteer = message;
+          notify();
+        });
+      }
       const onUpdate = params => {
-        if (scoped.aborted || streamError || done || params?.sessionId !== sessionId) return;
+        if (scoped.aborted || steering || streamError || done || params?.sessionId !== sessionId) return;
         const update = params.update;
         if (update?.sessionUpdate === 'tool_call' || update?.sessionUpdate === 'tool_call_update') {
+          toolActivity = true;
+          pendingSteer = undefined;
           let observed = false;
           try { observed = entry.bridge?.observe(params) === true; }
           catch { /* An unrecognized update is denied below. */ }
@@ -470,26 +501,56 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         if (size > MAX_OUTPUT_CHARS || ++chunks > MAX_OUTPUT_CHUNKS) {
           streamError = failure('AGY_OUTPUT_LIMIT');
           closeSoon(entry);
-        } else queue.push({ type, text });
+        } else {
+          const tail = queue.at(-1);
+          if (queue.length >= OUTPUT_BATCH_BACKLOG && tail?.type === type) {
+            (tail.parts ??= [tail.text]).push(text);
+            tail.text = undefined;
+          } else queue.push({ type, text });
+        }
         notify();
       };
       // Observe rejection even if the consumer stops before awaiting the next chunk.
-      void entry.rpc.request('session/prompt', { sessionId, prompt }, {
-        signal: scoped, timeoutMs: idleTimeoutMs, onUpdate,
+      const promptDone = entry.rpc.request('session/prompt', { sessionId, prompt }, {
+        signal: AbortSignal.any([scoped, promptController.signal]), timeoutMs: idleTimeoutMs, onUpdate,
       }).then(result => { response = result; }, error => { streamError ??= error; })
         .then(() => {
           try { unbind(entry); } catch (error) { streamError ??= error; }
           done = true;
           notify();
         });
+      const canSteer = () => !done && !toolActivity && !steering && hasVisibleText && pendingSteer &&
+        agent?.inbox?.nextStep?.includes(pendingSteer);
+      const maybeSteer = async () => {
+        if (!canSteer()) return false;
+        // Revoke DSH tool authority before yielding another chunk. An ACP tool
+        // call already observed above permanently disables this route.
+        steering = true;
+        unbind(entry);
+        promptController.abort();
+        await promptDone;
+        if (signal.aborted) throw failure('ABORTED');
+        // Only our dedicated prompt cancellation is a successful steer.
+        if (streamError?.code !== 'ABORT_ERR') {
+          if (streamError) throw streamError;
+          return false;
+        }
+        streamError = undefined;
+        // Complete transport and bridge teardown before the next block-end
+        // yield can pause consumption; do not abort the host's turn signal.
+        await close(entry);
+        ensureRunning(signal);
+        return true;
+      };
 
       let index = -1;
       let blockType;
       let parts = [];
-      const visible = [];
+      let steered = false;
       for (;;) {
         if (streamError) throw safeFailure(streamError, signal);
         ensureRunning(scoped);
+        if (canSteer() && await maybeSteer()) { steered = true; break; }
         if (!queue.length) {
           if (done) break;
           await waitFor(new Promise(resolve => { wake = resolve; }), scoped);
@@ -499,6 +560,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         for (const delta of queue.splice(0)) {
           if (streamError) throw safeFailure(streamError, signal);
           ensureRunning(scoped);
+          if (canSteer() && await maybeSteer()) { steered = true; break; }
           if (delta.type !== blockType) {
             if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: parts.join('') } };
             ensureRunning(scoped);
@@ -507,20 +569,26 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             yield { type: 'block-start', index: ++index, blockType };
             ensureRunning(scoped);
           }
-          parts.push(delta.text);
-          if (blockType === 'text') visible.push(delta.text);
-          yield { type: `${blockType}-delta`, index, text: delta.text };
+          const text = delta.parts ? delta.parts.join('') : delta.text;
+          parts.push(text);
+          if (blockType === 'text') {
+            visible.push(text);
+            if (!hasVisibleText && /\S/u.test(text)) hasVisibleText = true;
+          }
+          yield { type: `${blockType}-delta`, index, text };
         }
+        if (steered) break;
       }
-      const reason = finishReason(response?.stopReason);
+      const reason = steered ? { kind: 'stop' } : finishReason(response?.stopReason);
       if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: parts.join('') } };
-      ensureRunning(scoped);
+      ensureRunning(steered ? signal : scoped);
       const usage = parseUsage(response?.usage);
       if (usage) yield { type: 'usage', usage };
-      ensureRunning(scoped);
+      ensureRunning(steered ? signal : scoped);
       // MCP HTTP has no ACP turn identifier: never carry a bridge across prompts.
-      if (key !== undefined && !entry.bridge && response.stopReason === 'end_turn' && !entry.rpc.closed) {
-        entry.previous = snapshot(messages, visible.join(''));
+      if (!steered && key !== undefined && !entry.bridge && response.stopReason === 'end_turn' && !entry.rpc.closed) {
+        const assistantText = visible.join('');
+        entry.previous = preparedHistory ? snapshotPrepared(preparedHistory, assistantText) : snapshot(messages, assistantText);
         committed = Boolean(entry.previous);
       }
       terminal = { type: 'finish', reason };
@@ -528,6 +596,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       throw safeFailure(streamError ?? error, signal);
     } finally {
       signal.removeEventListener('abort', onAbort);
+      try { offInbox?.(); } catch { /* advisory subscription */ }
       try {
         if (entry) {
           if (committed && !disposed && !signal.aborted && !entry.closing && entry.backend === currentConfig.backend) {
