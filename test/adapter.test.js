@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -41,9 +41,9 @@ test('discovers models, streams deltas, reuses verified history and isolates for
     const models = await adapter.listModels();
     assert.deepEqual(models.map(({ id }) => id), ['fake-fast', 'fake-pro']);
     assert.deepEqual(models[1].inputModalities, ['text', 'image']);
-    assert.equal(models[1].reasoning, undefined);
     assert.deepEqual(await adapter.resolveModel(provider, options.model), models[1]);
-    assert.deepEqual(models[0].reasoning.efforts.map(({ id }) => id), ['low', 'high']);
+    assert.deepEqual(models.map(row => row.reasoning.efforts.map(({ id }) => id)), [['high', 'low'], ['high', 'medium']]);
+    assert.ok(models.every(row => !Object.hasOwn(row.reasoning, 'defaultEffort')));
 
     const first = await run([user()]);
     const initial = stats(first);
@@ -51,6 +51,7 @@ test('discovers models, streams deltas, reuses verified history and isolates for
       pid: initial.pid, promptCount: 1, sessionCount: 1, textLength: 10, model: 'fake-pro', effort: 'high',
     });
     assert.ok(Number.isSafeInteger(initial.pid) && initial.pid > 0);
+    assert.deepEqual(await adapter.resolveModel(provider, options.model), models[1]);
     const continuation = [user(), message('assistant', first[3].block.text), user()];
     const aux = stats(await run(continuation, { purpose: 'aux' }));
     assert.notEqual(aux.pid, initial.pid);
@@ -75,15 +76,17 @@ const fakeCliTest = { skip: process.platform === 'win32' ? 'fixture uses a POSIX
 
 // A separate local JSON-RPC peer lets tests drive the response ordering and
 // values without changing the shared transport fixture or invoking real agy.
-async function withPeer(handler, run, ctx = {}) {
+async function withPeer(handler, run, ctx = {}, { trace = false, ...config } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), 'dsh-agy-test-'));
   const executable = join(cwd, 'peer.mjs');
+  const tracePath = join(cwd, 'trace.ndjson');
   const previousPath = process.env.PATH;
   let adapter;
   try {
     process.env.PATH = dirname(process.execPath);
     await writeFile(executable, `#!/usr/bin/env node
 import { createInterface } from 'node:readline';
+${trace ? "import { appendFileSync } from 'node:fs';" : ''}
 const memo = {};
 let model = 'fake-fast';
 let effort = 'low';
@@ -105,6 +108,21 @@ for await (const line of createInterface({ input: process.stdin })) {
     method: 'session/update', params: { sessionId: sid, update: { sessionUpdate, ...fields } },
   });
   const chunk = (kind, text, sid) => update('agent_' + kind + '_chunk', { content: { type: 'text', text } }, sid);
+  ${trace ? `
+  const row = { pid: process.pid, method };
+  if (method === 'initialize') {
+    const args = process.argv.slice(2);
+    row.argCount = args.length;
+    row.flags = args.filter(arg => ['acp', '--stdio', '--disable-telemetry', '--sandbox'].includes(arg));
+  } else if (method === 'session/new') {
+    const enabledTools = params?._meta?.antigravity?.enabledTools;
+    row.mcpCount = Array.isArray(params?.mcpServers) ? params.mcpServers.length : undefined;
+    row.toolCount = Array.isArray(enabledTools) ? enabledTools.length : undefined;
+  } else if (method === 'session/set_config_option') {
+    row.configId = params?.configId;
+    if (row.configId === 'model') ({ value: row.value, sessionId: row.sessionId } = params);
+  }
+  appendFileSync(${JSON.stringify(tracePath)}, JSON.stringify(row) + '\\n');` : ''}
   ${handler}
   if (method === 'initialize') respond({ protocolVersion: 1, agentCapabilities: {} });
   if (method === 'session/new') respond({ sessionId, configOptions: config() });
@@ -118,11 +136,12 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }
 `, { mode: 0o700 });
-    adapter = createAdapter(class {}, ctx, { binary: executable, idleTimeoutMs: 3000 });
+    adapter = createAdapter(class {}, ctx, { binary: executable, idleTimeoutMs: 3000, ...config });
     const stream = (text = 'test', overrides) => adapter.stream({
       provider, model: 'fake-fast', sessionId: 'test-session', messages: [user(text)], ...overrides,
     });
-    await run({ adapter, stream });
+    const transcript = async () => (await readFile(tracePath, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
+    await run({ adapter, stream, transcript });
   } finally {
     try { await adapter?.dispose(); }
     finally {
@@ -277,7 +296,7 @@ test('requires the CLI to confirm an explicit model change before prompting', fa
   }
   if (method === 'session/prompt') respond({ stopReason: 'end_turn' });`, async ({ stream, adapter }) => {
     assert.equal((await adapter.resolveModel(provider, 'fake-pro')).reasoning, undefined,
-      'lookup must neither issue the rejected setter nor copy the default model’s efforts');
+      'an unconfirmed probe must not copy the default model’s efforts');
     await assert.rejects(collect(stream('test', { model: 'fake-pro' })), { code: 'AGY_CONFIG_REJECTED' });
   });
 });
@@ -292,6 +311,125 @@ test('validates requested effort using the selected model’s returned options',
     await assert.rejects(collect(stream('test', { model: 'fake-pro', reasoningEffort: 'low' })),
       { code: 'AGY_EFFORT_UNAVAILABLE' });
   });
+});
+
+test('probes each advertised model in one unprompted session and keeps successful rows after a failure', fakeCliTest, async () => {
+  await withPeer(`
+    if (method === 'initialize') {
+      respond({ protocolVersion: 1, agentCapabilities: {},
+        agentInfo: { name: 'fake-peer', version: '1.2.3+' + process.pid,
+          title: 'Fake ACP Peer', token: 'fixture-sensitive-field' } });
+      continue;
+    }
+    const catalogConfig = () => {
+      const options = config();
+      options[0].options[0].options.splice(1, 0,
+        { value: 'fake-broken', name: 'Broken' }, { value: 'fake-plain', name: 'Plain' });
+      options[0].options[0].options.at(-1).name = 'Pro ' + process.pid;
+      if (model === 'fake-plain') options.pop();
+      if (model === 'fake-pro') options[1].options = [
+        { value: 'careful', name: 'Careful' }, { value: 'vendor/deep-v2', name: 'Deep v2' },
+        { value: 'not a selector', name: 'Invalid' }, { value: 'bad' + String.fromCharCode(0), name: 'Invalid' },
+      ];
+      return options;
+    };
+    if (method === 'session/new') {
+      respond({ sessionId, configOptions: catalogConfig() });
+      continue;
+    }
+    if (method === 'session/set_config_option' && params.configId === 'model') {
+      if (params.value === 'fake-broken') {
+        const options = catalogConfig();
+        options[0].currentValue = params.value;
+        update('config_option_update', { configOptions: options });
+        send({ id, error: { code: -32000, message: 'Not selectable' } });
+      } else {
+        model = params.value;
+        effort = model === 'fake-pro' ? 'careful' : 'unlisted-default';
+        respond({ configOptions: catalogConfig() });
+      }
+      continue;
+    }
+    if (method === 'session/set_config_option' && params.configId === 'thought_level') {
+      effort = params.value;
+      respond({ configOptions: catalogConfig() });
+      continue;
+    }
+    if (method === 'session/prompt') { chunk('message', effort); respond({ stopReason: 'end_turn' }); }
+  `, async ({ adapter, stream, transcript }) => {
+    const models = await adapter.listModels();
+    assert.deepEqual(models.map(({ id, reasoning }) => [id, reasoning?.efforts]), [
+      ['fake-fast', [{ id: 'low', name: 'Low' }]], ['fake-broken', undefined], ['fake-plain', undefined],
+      ['fake-pro', [{ id: 'careful', name: 'Careful' }, { id: 'vendor/deep-v2', name: 'Deep v2' }]],
+    ]);
+    assert.ok(!Object.hasOwn(models.at(-1).reasoning, 'defaultEffort'));
+    const first = await transcript();
+    assert.equal(new Set(first.map(row => row.pid)).size, 1);
+    assert.equal(first.filter(row => row.method === 'initialize').length, 1);
+    const opens = first.filter(row => row.method === 'session/new');
+    assert.equal(opens.length, 1);
+    assert.equal(opens[0].mcpCount, 0);
+    assert.equal(opens[0].toolCount, 0);
+    const setters = first.filter(row => row.method === 'session/set_config_option');
+    assert.deepEqual(setters.map(row => row.value).sort(), ['fake-broken', 'fake-plain', 'fake-pro']);
+    assert.ok(setters.every(row => row.sessionId === 'fake-session' && row.configId === 'model'));
+    assert.ok(first.every(({ method }) => ['initialize', 'session/new', 'session/set_config_option'].includes(method)));
+
+    assert.deepEqual(await adapter.listModels(), models);
+    assert.deepEqual(await adapter.resolveModel(provider, 'fake-pro'), models.at(-1));
+    assert.deepEqual(await transcript(), first);
+    const { models: refreshed, agentInfo } = await adapter.refreshCatalogStatus();
+    const rows = await transcript();
+    const sessions = rows.filter(row => row.method === 'session/new');
+    assert.equal(sessions.length, 2);
+    assert.equal(rows.filter(row => row.method === 'initialize').length, 2);
+    assert.deepEqual(agentInfo, { name: 'fake-peer', version: `1.2.3+${sessions[1].pid}` });
+    assert.equal(models.at(-1).name, `Pro ${sessions[0].pid}`);
+    assert.equal(refreshed.at(-1).name, `Pro ${sessions[1].pid}`);
+    assert.notEqual(refreshed.at(-1).name, models.at(-1).name);
+    assert.deepEqual(await adapter.listModels(), refreshed);
+    const selected = await collect(stream('test', { model: 'fake-pro', reasoningEffort: 'vendor/deep-v2' }));
+    assert.equal(selected.find(event => event.type === 'text-delta').text, 'vendor/deep-v2');
+  }, {}, { trace: true });
+});
+
+test('keeps a legacy ACP catalog without effort metadata and still selects its models', fakeCliTest, async () => {
+  await withPeer(`
+    if (method === 'session/new') {
+      respond({ sessionId, models: { currentModelId: model, availableModels: [
+        { modelId: 'fake-fast', name: 'Fake Fast' }, { modelId: 'fake-pro', name: 'Fake Pro' },
+      ] } });
+      continue;
+    }
+    if (method === 'session/set_model') { model = params.modelId; respond({}); }
+    if (method === 'session/prompt') { chunk('message', model); respond({ stopReason: 'end_turn' }); }
+  `, async ({ adapter, stream }) => {
+    const { models, agentInfo } = await adapter.refreshCatalogStatus();
+    assert.equal(agentInfo, undefined);
+    assert.deepEqual(models.map(row => [row.id, row.reasoning]), [['fake-fast', undefined], ['fake-pro', undefined]]);
+    const selected = await collect(stream('test', { model: 'fake-pro' }));
+    assert.equal(selected.find(event => event.type === 'text-delta').text, 'fake-pro');
+    await assert.rejects(collect(stream('test', { model: 'fake-pro', reasoningEffort: 'low' })),
+      { code: 'AGY_EFFORT_UNAVAILABLE' });
+  });
+});
+
+test('zero catalog TTL and custom idle timeout apply to the configured binary with no mode override', fakeCliTest, async () => {
+  await withPeer('', async ({ adapter, stream, transcript }) => {
+    const [catalog, pro] = await Promise.all([adapter.listModels(), adapter.resolveModel(provider, 'fake-pro')]);
+    assert.deepEqual(pro, catalog[1]);
+    assert.equal((await transcript()).filter(row => row.method === 'session/new').length, 1);
+    assert.deepEqual(await adapter.listModels(), catalog);
+    assert.equal((await transcript()).filter(row => row.method === 'session/new').length, 2);
+    await assert.rejects(collect(stream()), { code: 'TIMEOUT' });
+    const rows = await transcript();
+    for (const { argCount, flags } of rows.filter(row => row.method === 'initialize')) {
+      assert.equal(argCount, 4);
+      assert.deepEqual(flags, ['acp', '--stdio', '--disable-telemetry', '--sandbox']);
+    }
+    assert.equal(rows.filter(({ method }) => method === 'session/prompt').length, 1);
+    assert.ok(rows.every(({ method, configId }) => method !== 'session/set_mode' && configId !== 'mode'));
+  }, {}, { trace: true, catalogTtlMs: 0, idleTimeoutMs: 60 });
 });
 
 test('catalog cancellation does not cancel a shared discovery or mutate cached metadata', fakeCliTest, async () => {
@@ -310,13 +448,35 @@ test('catalog cancellation does not cancel a shared discovery or mutate cached m
     const [catalog, pro, fast] = await survivors;
     assert.deepEqual(catalog.map(row => row.id), ['fake-fast', 'fake-pro']);
     assert.deepEqual(pro, catalog[1]);
-    assert.equal(pro.reasoning, undefined);
+    assert.deepEqual(pro.reasoning.efforts.map(row => row.id), ['max', 'high']);
     assert.deepEqual(fast.reasoning.efforts.map(row => row.id), ['low']);
     catalog[1].name = 'changed';
     fast.reasoning.efforts[0].id = 'changed';
     assert.equal((await adapter.listModels())[1].name, 'Fake Pro');
     assert.equal((await adapter.resolveModel(provider, 'fake-fast')).reasoning.efforts[0].id, 'low');
   });
+});
+
+test('limits active processes to eight by default and at most, or to a lower configured cap', fakeCliTest, async () => {
+  for (const [config, limit] of [[{}, 8], [{ maxProcesses: 9 }, 8], [{ maxProcesses: 1 }, 1]]) {
+    await withPeer(`if (method === 'session/prompt') {
+      chunk('message', 'ready');
+      if (params.prompt[0].text !== 'stall') respond({ stopReason: 'end_turn' });
+    }`, async ({ adapter, stream }) => {
+      await adapter.listModels();
+      const active = [];
+      try {
+        for (let i = 0; i < limit; i++) {
+          const iter = stream('stall', { sessionId: `pool-${i}` })[Symbol.asyncIterator]();
+          active.push(iter);
+          assert.equal((await iter.next()).value.type, 'block-start');
+        }
+        await assert.rejects(collect(stream('overflow')), { code: 'AGY_POOL_BUSY' });
+      } finally {
+        await Promise.all(active.map(iter => iter.return()));
+      }
+    }, {}, { idleTimeoutMs: 30_000, ...config });
+  }
 });
 
 test('explicit iterator return cancels a pending prompt and releases its session key', fakeCliTest, async () => {
@@ -459,40 +619,56 @@ test('guards explicit effort failures and cold-restarts safely when restore cann
   });
 });
 
-test('updates catalog reasoning from confirmed model setter only', fakeCliTest, async () => {
+test('conversation model and effort changes cannot overwrite or publish a catalog snapshot', fakeCliTest, async () => {
   const events = [];
-  let throwOnEmit = true;
-  const ctx = { emit(event, name) { events.push([event, name]); if (throwOnEmit) throw new Error('listener error'); } };
-  await withPeer(`if (method === 'session/set_config_option') memo.sets = (memo.sets ?? 0) + 1;
-  if (method === 'session/prompt') { chunk('message', String(memo.sets ?? 0)); respond({ stopReason: 'end_turn' }); }`,
+  const ctx = { emit(event, name) { events.push([event, name]); } };
+  await withPeer(`if (method === 'session/set_config_option') {
+    memo.sets = (memo.sets ?? 0) + 1;
+    if (params.configId === 'thought_level') {
+      effort = params.value;
+      const options = config();
+      options[1].options.push({ value: 'xhigh', name: 'Extra high' });
+      respond({ configOptions: options });
+      continue;
+    }
+  }
+  if (method === 'session/prompt') { chunk('message', memo.sets + ':' + effort); respond({ stopReason: 'end_turn' }); }`,
   async ({ adapter, stream }) => {
     const initial = await adapter.listModels();
     assert.deepEqual(initial[0].reasoning.efforts.map(e => e.id), ['low']);
-    assert.equal(initial[1].reasoning, undefined);
+    assert.deepEqual(initial[1].reasoning.efforts.map(e => e.id), ['max', 'high']);
+    assert.ok(!Object.hasOwn(initial[1].reasoning, 'defaultEffort'));
     assert.deepEqual(events, []);
 
     const first = await collect(stream('hi', { model: 'fake-pro' }));
-    assert.equal(first.find(e => e.type === 'text-delta').text, '1');
+    assert.equal(first.find(e => e.type === 'text-delta').text, '1:high');
     assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'stop' } });
-    assert.deepEqual(events, [['llm/models-updated', provider]]);
-    assert.deepEqual((await adapter.resolveModel(provider, 'fake-pro')).reasoning.efforts.map(e => e.id), ['high', 'max']);
-
-    throwOnEmit = false;
-    await collect(stream('again', { model: 'fake-pro' }));
-    assert.equal(events.length, 1);
-    assert.equal((await adapter.refreshCatalog())[1].reasoning, undefined);
+    const explicit = await collect(stream('again', { sessionId: 'explicit', model: 'fake-pro', reasoningEffort: 'max' }));
+    assert.equal(explicit.find(e => e.type === 'text-delta').text, '2:max');
+    assert.deepEqual(await adapter.resolveModel(provider, 'fake-pro'), initial[1]);
+    assert.deepEqual(await adapter.refreshCatalog(), initial);
+    assert.deepEqual(events, []);
   }, ctx);
 
-  await withPeer(`if (method === 'session/new') {
+  await withPeer(`if (method === 'initialize') {
+    respond({ protocolVersion: 1, agentCapabilities: {},
+      agentInfo: { name: 'fake-peer', version: '/fixture/private/not-a-version' } });
+    continue;
+  }
+  if (method === 'session/new') {
     respond({ sessionId, models: { currentModelId: 'm1', availableModels: [{ modelId: 'm1', name: 'M1' }, { modelId: 'm2', name: 'M2' }] },
       configOptions: [{ id: 'thought_level', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }] });
     continue;
   }
   if (method === 'session/set_model') { respond({}); continue; }
   if (method === 'session/prompt') respond({ stopReason: 'end_turn' });`, async ({ adapter, stream }) => {
-    await adapter.listModels();
+    const { models: initial, agentInfo } = await adapter.refreshCatalogStatus();
+    assert.equal(agentInfo, undefined);
+    assert.deepEqual(initial[0].reasoning.efforts.map(e => e.id), ['low']);
     assert.deepEqual(await collect(stream('t', { model: 'm2' })), [{ type: 'finish', reason: { kind: 'stop' } }]);
+    await assert.rejects(collect(stream('t', { model: 'm2', reasoningEffort: 'low' })),
+      { code: 'AGY_EFFORT_UNAVAILABLE' });
     assert.equal((await adapter.resolveModel(provider, 'm2')).reasoning, undefined);
-    assert.equal(events.length, 1);
+    assert.deepEqual(events, []);
   }, ctx);
 });

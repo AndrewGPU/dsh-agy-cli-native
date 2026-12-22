@@ -9,6 +9,7 @@ import { captureToolContext, createBridge } from './mcp.js';
 
 export const PROVIDER = 'agy-cli-native';
 const CATALOG_TTL_MS = 300_000;
+const IDLE_TIMEOUT_MS = 600_000;
 const MAX_PROCESSES = 8;
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
 const MAX_OUTPUT_CHUNKS = 32_768;
@@ -53,7 +54,7 @@ function failure(code) {
 function safeFailure(error, signal) {
   if (signal?.aborted || error?.name === 'AbortError') return failure('ABORTED');
   const code = error?.code;
-  if (code === 'ABORT_ERR') return failure('ABORTED'); // ACP transport's internal code.
+  if (code === 'ABORT_ERR' || (code === 'RPC_REJECTED' && error.rpcCode === -32800)) return failure('ABORTED');
   return failure(typeof code === 'string' && Object.hasOwn(ERRORS, code) ? code : 'AGY_FAILED');
 }
 
@@ -118,11 +119,12 @@ function finishReason(stop) {
   }
 }
 
-export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs = 600_000 } = {}) {
+export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   const entries = new Set();
   const parked = new Map();
   const activeKeys = new Map();
   const toolContext = captureToolContext(ctx);
+  let currentConfig;
   let cache;
   let loading;
   let disposed;
@@ -130,6 +132,34 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
   function checkLive(signal) {
     ensureRunning(signal);
     if (disposed) throw failure('CLOSED');
+  }
+
+  function configSnapshot(signal) {
+    checkLive(signal);
+    const {
+      binary = 'agy', idleTimeoutMs = IDLE_TIMEOUT_MS, catalogTtlMs = CATALOG_TTL_MS, maxProcesses = MAX_PROCESSES,
+    } = (typeof configSource === 'function' ? configSource() : configSource) ?? {};
+    if (!nonempty(binary) || !Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1 || idleTimeoutMs > 2_147_483_647 ||
+        !Number.isSafeInteger(catalogTtlMs) || catalogTtlMs < 0 || catalogTtlMs > 2_147_483_647 ||
+        !Number.isSafeInteger(maxProcesses) || maxProcesses < 1) throw failure('AGY_INVALID_REQUEST');
+    const previous = currentConfig;
+    const changed = previous?.backend.binary !== binary;
+    const backend = changed ? { binary } : previous.backend;
+    currentConfig = { backend, idleTimeoutMs, catalogTtlMs, maxProcesses: Math.min(MAX_PROCESSES, maxProcesses) };
+    if (changed) {
+      invalidateCatalog();
+      for (const entry of parked.values()) closeSoon(entry);
+    } else if (!catalogTtlMs) cache = undefined;
+    if (previous?.idleTimeoutMs !== idleTimeoutMs) {
+      for (const entry of parked.values()) armIdleTimer(entry);
+    }
+    trimPool();
+    return currentConfig;
+  }
+
+  function checkBackend(backend, signal) {
+    checkLive(signal);
+    if (backend !== currentConfig.backend) throw failure('ABORTED');
   }
 
   function unbind(entry) {
@@ -169,8 +199,10 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
 
   function closeSoon(entry) { void close(entry).catch(() => {}); }
 
-  async function newEntry(key, signal, tools = []) {
-    while (entries.size >= MAX_PROCESSES) {
+  async function newEntry(key, backend, signal, { tools = [], catalog } = {}) {
+    // Count catalog and closing entries too. A concurrent config change may
+    // reduce the limit while this call is waiting for an occupied slot.
+    while (entries.size >= currentConfig.maxProcesses) {
       checkLive(signal);
       const idle = parked.values().next().value;
       const closing = [...entries].find(entry => entry.closing)?.closing;
@@ -178,7 +210,8 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
       await waitFor(closing ?? close(idle), signal);
     }
     checkLive(signal);
-    const entry = { key, controller: new AbortController() };
+    const entry = { key, backend, controller: new AbortController() };
+    if (catalog) catalog.entry = entry;
     entries.add(entry);
     entry.spawn = (async () => {
       entry.cwd = await mkdtemp(join(tmpdir(), 'dsh-agy-'));
@@ -187,25 +220,46 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
       if (tools.length) entry.bridge = await createBridge(ctx, toolContext);
       checkLive(signal);
       ensureRunning(entry.controller.signal);
-      entry.rpc = spawnAgy(ctx, { binary, cwd: entry.cwd, permission: params => entry.bridge?.permission(params) });
+      entry.rpc = spawnAgy(ctx, { binary: backend.binary, cwd: entry.cwd, permission: params => entry.bridge?.permission(params) });
     })();
     // Ownership is handed to the caller before awaiting spawn.
     void entry.spawn.catch(() => {});
     return entry;
   }
 
-  function takeParked(key) {
+  function takeParked(key, backend) {
     const entry = parked.get(key);
-    if (entry) {
-      parked.delete(key);
-      clearTimeout(entry.timer);
+    if (entry?.backend !== backend) return;
+    if (Date.now() - entry.parkedAt >= currentConfig.idleTimeoutMs) {
+      closeSoon(entry);
+      return;
     }
+    parked.delete(key);
+    clearTimeout(entry.timer);
     return entry;
   }
 
+  function armIdleTimer(entry) {
+    clearTimeout(entry.timer);
+    const remaining = currentConfig.idleTimeoutMs - (Date.now() - entry.parkedAt);
+    if (remaining <= 0) closeSoon(entry);
+    else entry.timer = setTimeout(() => closeSoon(entry), Math.min(remaining, 2_147_483_647)).unref();
+  }
+
+  function trimPool() {
+    let excess = [...entries].filter(entry => !entry.closing).length - currentConfig.maxProcesses;
+    // Active turns can finish using the snapshot they started with.
+    for (const entry of parked.values()) {
+      if (excess-- <= 0) break;
+      closeSoon(entry);
+    }
+  }
+
   function park(entry) {
+    entry.parkedAt = Date.now();
     parked.set(entry.key, entry);
-    entry.timer = setTimeout(() => closeSoon(entry), idleTimeoutMs).unref();
+    armIdleTimer(entry);
+    trimPool();
   }
 
   function bindBridge(entry, request, signal, sessionId) {
@@ -217,60 +271,83 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
 
   async function startSession(entry, signal, request) {
     await waitFor(entry.spawn, signal);
-    ensureRunning(signal);
+    checkLive(signal);
     // Eager discovery can call tools/list before session/new has returned its ID.
     bindBridge(entry, request, signal);
     const mcpServers = entry.bridge ? [entry.bridge.server] : [];
     return waitFor(openSession(entry.rpc, { cwd: entry.cwd, signal, mcpServers }), signal);
   }
 
-  function updateCatalogReasoning(cached, model, reasoning) {
-    if (!cached || !reasoning || disposed || cache !== cached || cached.expires <= Date.now()) return;
-    const row = cached.models.find(item => item.id === model);
-    if (!row || isDeepStrictEqual(row.reasoning, reasoning)) return;
-    row.reasoning = reasoning;
-    try { ctx.emit?.('llm/models-updated', PROVIDER); }
-    catch { /* Notification failures must not interrupt streaming. */ }
+  function stopCatalogLoad() {
+    const stale = loading;
+    loading = undefined;
+    stale?.controller.abort();
+    // Mark the slot as closing immediately so a replacement can wait for it
+    // even when the pool limit is one.
+    if (stale?.entry) closeSoon(stale.entry);
   }
 
   function invalidateCatalog() {
     cache = undefined;
-    const stale = loading;
-    loading = undefined;
-    stale?.controller.abort();
+    stopCatalogLoad();
   }
 
-  async function discover(signal) {
+  async function discover(backend, record) {
+    const signal = record.controller.signal;
     let entry;
+    let catalog;
     try {
-      entry = await newEntry(undefined, signal);
+      entry = await newEntry(undefined, backend, signal, { catalog: record });
       const scoped = AbortSignal.any([signal, entry.controller.signal]);
       const session = await startSession(entry, scoped);
-      ensureRunning(scoped);
-      return session.models;
+      catalog = await session.discoverCatalog(scoped);
     } finally {
-      if (entry) await close(entry);
+      if (entry) {
+        const cleanup = close(entry);
+        // A cleanup error must not replace a transport or cancellation error.
+        if (catalog === undefined) await cleanup.catch(() => {});
+        else await cleanup;
+      }
     }
+    return catalog;
   }
 
-  async function readCatalog(signal, refresh = false) {
-    checkLive(signal);
-    if (!refresh && cache?.expires > Date.now()) return cache.models;
+  async function readCatalog({ backend, catalogTtlMs }, signal, refresh = false) {
+    if (!refresh && cache && Date.now() - cache.loadedAt < catalogTtlMs) return cache.catalog;
     if (!loading) {
-      const record = { controller: new AbortController() };
+      const record = { controller: new AbortController(), waiters: 0 };
       loading = record;
-      record.promise = discover(record.controller.signal).then(models => {
-        checkLive(record.controller.signal);
-        if (loading === record) cache = { models, expires: Date.now() + CATALOG_TTL_MS };
-        return models;
+      record.promise = discover(backend, record).then(catalog => {
+        checkBackend(backend, record.controller.signal);
+        if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0) {
+          cache = { catalog, loadedAt: Date.now() };
+        }
+        return catalog;
       }).finally(() => {
         if (loading === record) loading = undefined;
       });
     }
-    return waitFor(loading.promise, signal);
+    const record = loading;
+    record.waiters++;
+    try {
+      return await waitFor(record.promise, signal);
+    } finally {
+      if (--record.waiters === 0 && loading === record) stopCatalogLoad();
+    }
   }
 
-  async function* generate(options, consumerSignal) {
+  async function findModel(provider, model, signal) {
+    checkLive(signal);
+    if (provider !== PROVIDER || !nonempty(model)) throw failure('AGY_INVALID_REQUEST');
+    const config = configSnapshot(signal);
+    const { models } = await readCatalog(config, signal);
+    checkBackend(config.backend, signal);
+    const known = models.find(row => row.id === model);
+    if (!known) throw failure('AGY_MODEL_NOT_FOUND');
+    return { config, model: structuredClone(known) };
+  }
+
+  async function* generate(options, consumerSignal, prepared) {
     const signal = options.signal ? AbortSignal.any([options.signal, consumerSignal]) : consumerSignal;
     const key = options.purpose == null && nonempty(options.sessionId) ? options.sessionId : undefined;
     let entry;
@@ -284,7 +361,11 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
     signal.addEventListener('abort', onAbort, { once: true });
     try {
       checkLive(signal);
-      if (options.provider !== PROVIDER || !nonempty(options.model) || !Array.isArray(options.messages) ||
+      // Prepared calls have already exposed this backend's model capabilities
+      // to the host. A later config change must not redirect their messages.
+      const { backend, idleTimeoutMs } = prepared?.config ?? configSnapshot(signal);
+      if (options.provider !== PROVIDER || !nonempty(options.model) || (prepared && prepared.model !== options.model) ||
+          !Array.isArray(options.messages) ||
           (options.system != null && typeof options.system !== 'string') ||
           (options.tools != null && !Array.isArray(options.tools))) throw failure('AGY_INVALID_REQUEST');
       const context = options.tools?.length ? toolContext.get(options) : undefined;
@@ -292,7 +373,7 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
       if (key !== undefined) {
         if (activeKeys.has(key)) throw failure('AGY_SESSION_BUSY');
         activeKeys.set(key, signal);
-        entry = takeParked(key);
+        entry = takeParked(key, backend);
       }
       const messages = structuredClone(options.system ? [
         { role: 'system', content: [{ type: 'text', text: options.system }] }, ...options.messages,
@@ -323,7 +404,7 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
           entry = undefined;
         }
       }
-      if (!entry) entry = await newEntry(key, signal, settings.tools);
+      if (!entry) entry = await newEntry(key, backend, signal, settings);
       let scoped = AbortSignal.any([signal, entry.controller.signal]);
       if (updateEffort) {
         try {
@@ -333,29 +414,27 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
           entry.settings = settings;
         } catch (error) {
           ensureRunning(scoped);
-          if (!restoring || entry.rpc.closed ||
+          if (!restoring || entry.rpc.closed || error?.rpcCode === -32800 ||
               !['AGY_CONFIG_REJECTED', 'AGY_EFFORT_UNAVAILABLE', 'RPC_REJECTED'].includes(error?.code)) throw error;
           await close(entry);
           entry = undefined;
-          entry = await newEntry(key, signal, settings.tools);
+          entry = await newEntry(key, backend, signal, settings);
           scoped = AbortSignal.any([signal, entry.controller.signal]);
           skip = 0;
         }
       }
       if (!skip) {
         entry.session = await startSession(entry, scoped, request);
-        const cached = cache;
-        const reasoning = await waitFor(entry.session.select(settings.model, settings.effort, scoped), scoped);
+        await waitFor(entry.session.select(settings.model, settings.effort, scoped), scoped);
         ensureRunning(scoped);
         entry.settings = settings;
-        updateCatalogReasoning(cached, settings.model, reasoning);
       }
       ensureRunning(scoped);
       const { sessionId, capabilities } = entry.session;
       const prompt = await waitFor(buildPrompt(messages.slice(skip), {
         attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
       }), scoped);
-      ensureRunning(scoped);
+      checkLive(scoped);
       if (!prompt.length) throw failure('AGY_INVALID_REQUEST');
       bindBridge(entry, request, scoped, sessionId);
 
@@ -451,7 +530,7 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
       signal.removeEventListener('abort', onAbort);
       try {
         if (entry) {
-          if (committed && !disposed && !signal.aborted && !entry.closing) {
+          if (committed && !disposed && !signal.aborted && !entry.closing && entry.backend === currentConfig.backend) {
             try { unbind(entry); }
             catch (error) { await close(entry); throw error; }
             park(entry);
@@ -465,46 +544,54 @@ export function createAdapter(LlmAdapter, ctx, { binary = 'agy', idleTimeoutMs =
     yield terminal;
   }
 
+  function createStream(options, prepared) {
+    // AsyncGenerator.return() alone waits behind a pending next(). Abort the
+    // in-flight operation first so explicit stream shutdown is prompt too.
+    const consumer = new AbortController();
+    const iterator = generate(options, consumer.signal, prepared);
+    return {
+      [Symbol.asyncIterator]() { return this; },
+      next: value => iterator.next(value),
+      return(value) { consumer.abort(); return iterator.return(value); },
+      throw() { consumer.abort(); return iterator.throw(failure('ABORTED')); },
+    };
+  }
+
   return new class extends LlmAdapter {
     providerInfo() { return { id: PROVIDER, name: 'Antigravity CLI Native' }; }
     providerRetryPolicy() { return RETRY_POLICY; }
     async refreshCatalog(signal) {
+      return (await this.refreshCatalogStatus(signal)).models;
+    }
+    async refreshCatalogStatus(signal) {
       try {
-        const models = await readCatalog(signal, true);
-        checkLive(signal);
-        return structuredClone(models);
+        const config = configSnapshot(signal);
+        const catalog = await readCatalog(config, signal, true);
+        checkBackend(config.backend, signal);
+        return structuredClone(catalog);
       } catch (error) { throw safeFailure(error, signal); }
     }
     async listModels(provider = PROVIDER) {
       try {
         if (provider !== PROVIDER) throw failure('AGY_INVALID_REQUEST');
-        const models = await readCatalog();
-        checkLive();
+        const config = configSnapshot();
+        const { models } = await readCatalog(config);
+        checkBackend(config.backend);
         return structuredClone(models);
       } catch (error) { throw safeFailure(error); }
     }
     async resolveModel(provider, model, signal) {
+      try { return (await findModel(provider, model, signal)).model; }
+      catch (error) { throw safeFailure(error, signal); }
+    }
+    async prepareCall(provider, model, signal) {
       try {
+        const { config, model: known } = await findModel(provider, model, signal);
         checkLive(signal);
-        if (provider !== PROVIDER || !nonempty(model)) throw failure('AGY_INVALID_REQUEST');
-        const known = (await readCatalog(signal)).find(row => row.id === model);
-        checkLive(signal);
-        if (!known) throw failure('AGY_MODEL_NOT_FOUND');
-        return structuredClone(known);
+        return { model: known, stream: options => createStream(options, { config, model }) };
       } catch (error) { throw safeFailure(error, signal); }
     }
-    stream(options) {
-      // AsyncGenerator.return() alone waits behind a pending next(). Abort the
-      // in-flight operation first so explicit stream shutdown is prompt too.
-      const consumer = new AbortController();
-      const iterator = generate(options, consumer.signal);
-      return {
-        [Symbol.asyncIterator]() { return this; },
-        next: value => iterator.next(value),
-        return(value) { consumer.abort(); return iterator.return(value); },
-        throw() { consumer.abort(); return iterator.throw(failure('ABORTED')); },
-      };
-    }
+    stream(options) { return createStream(options); }
     dispose() {
       if (!disposed) {
         disposed = Promise.resolve().then(async () => {

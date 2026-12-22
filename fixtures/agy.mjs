@@ -17,11 +17,16 @@ const permissions = new Map();
 let nextPermission = 0;
 let promptCount = 0;
 let sessionCount = 0;
-const configOptions = [
-  { id: 'model', name: 'Model', type: 'select', currentValue: 'fake-fast',
-    options: [{ value: 'fake-fast', name: 'Fake Fast' }, { value: 'fake-pro', name: 'Fake Pro' }] },
-  { id: 'thought_level', name: 'Thinking', type: 'select', currentValue: 'low',
-    options: [{ value: 'high', name: 'High' }, { value: 'low', name: 'Low' }] },
+const models = [{ value: 'fake-fast', name: 'Fake Fast' }, { value: 'fake-pro', name: 'Fake Pro' }];
+const efforts = {
+  'fake-fast': [{ value: 'high', name: 'High' }, { value: 'low', name: 'Low' }],
+  'fake-pro': [{ value: 'high', name: 'High' }, { value: 'medium', name: 'Medium' }],
+};
+let model = 'fake-fast';
+let effort = 'low';
+const configOptions = () => [
+  { id: 'model', name: 'Model', type: 'select', currentValue: model, options: models },
+  { id: 'thought_level', name: 'Thinking', type: 'select', currentValue: effort, options: efforts[model] },
 ];
 
 function askPermission(requestId, sessionId) {
@@ -53,12 +58,19 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
     case 'session/new':
       sessionCount++;
       promptCount = 0;
-      done(requestId, { sessionId: id, configOptions });
+      model = 'fake-fast';
+      effort = 'low';
+      done(requestId, { sessionId: id, configOptions: configOptions() });
       break;
     case 'session/set_config_option': {
-      const option = configOptions.find(({ id }) => id === params.configId);
-      if (option?.options.some(({ value }) => value === params.value)) option.currentValue = params.value;
-      done(requestId, { configOptions });
+      const option = configOptions().find(({ id }) => id === params.configId);
+      if (params.sessionId === id && option?.options.some(({ value }) => value === params.value)) {
+        if (params.configId === 'model') {
+          model = params.value;
+          effort = model === 'fake-pro' ? 'medium' : 'low';
+        } else if (params.configId === 'thought_level') effort = params.value;
+      }
+      done(requestId, { configOptions: configOptions() });
       break;
     }
     case 'session/prompt': {
@@ -71,7 +83,7 @@ for await (const line of createInterface({ input: process.stdin, crlfDelay: Infi
         if (text.includes('test:stats')) {
           send(update(sessionId, 'stats:'));
           send(update(sessionId, JSON.stringify({ pid: process.pid, sessionCount, promptCount, textLength: text.length,
-            model: configOptions[0].currentValue, effort: configOptions[1].currentValue })));
+            model, effort })));
         } else send(update(sessionId, 'fake reply'));
         done(requestId, { stopReason: 'end_turn' });
       }

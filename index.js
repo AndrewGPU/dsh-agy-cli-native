@@ -1,34 +1,49 @@
-import { isAbsolute, parse } from 'node:path';
 import { LlmAdapter } from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
 import { createAdapter } from './adapter.js';
+import metadata from './package.json' with { type: 'json' };
 
 export const name = 'agy-cli-native';
 export const inject = ['llm'];
 
-const DEFAULT_BINARY = 'agy';
-const DEFAULT_IDLE_TIMEOUT_MS = 600_000;
+const MAX_TIMER_MS = 2_147_483_647;
+// On Windows, a leading slash alone is relative to the current drive.
+const BINARY_PATTERN = process.platform === 'win32'
+  ? /^(?![^\x00]*\x00)(?:agy$|[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/]+[^\\/])/u
+  : /^(?:agy|\/[^\x00]*)$/u;
 
-export const Config = Schema.object({
-  binary: Schema.string().default(DEFAULT_BINARY).description('Use agy on PATH or provide an absolute executable path.'),
-  idleTimeoutMs: Schema.number().min(1).max(2_147_483_647).step(1).default(DEFAULT_IDLE_TIMEOUT_MS)
+const optionFields = {
+  binary: Schema.string().pattern(BINARY_PATTERN).default('agy')
+    .description('Use agy on PATH or provide an absolute executable path.'),
+  idleTimeoutMs: Schema.number().min(1).max(MAX_TIMER_MS).step(1).default(600_000)
     .description('Milliseconds without activity before ending a prompt.'),
-});
+  catalogTtlMs: Schema.number().min(0).max(MAX_TIMER_MS).step(1).default(300_000)
+    .description('Model catalog cache lifetime in milliseconds. Set to 0 to disable catalog caching.'),
+  maxProcesses: Schema.number().min(1).max(8).step(1).default(8)
+    .description('Maximum number of managed Antigravity CLI processes.'),
+};
+const Options = Schema.object(optionFields);
+// The host's plugin detail form only accepts edits to volatile fields.
+export const Config = Schema.object(Object.fromEntries(
+  Object.entries(optionFields).map(([key, field]) => [key, field.volatile()]),
+));
+
+function snapshotOptions(config) {
+  return Options(Object.fromEntries(Object.keys(optionFields).map(key => {
+    const value = config[key];
+    return [key, typeof value?.get === 'function' ? value.get() : value];
+  })));
+}
 
 export function apply(ctx, config = {}) {
-  const binary = config.binary === undefined ? DEFAULT_BINARY : config.binary;
-  if (binary !== DEFAULT_BINARY && (typeof binary !== 'string' || binary.includes('\0')
-    || !isAbsolute(binary) || (process.platform === 'win32' && parse(binary).root.length === 1))) {
-    throw new TypeError('Antigravity CLI binary must be agy or an absolute executable path.');
-  }
-
-  const idleTimeoutMs = config.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
-  if (!Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1 || idleTimeoutMs > 2_147_483_647) {
-    throw new TypeError('Antigravity CLI idle timeout must be a positive timer duration in milliseconds.');
-  }
-
+  const readOptions = () => snapshotOptions(config);
+  readOptions(); // Reject invalid initial values before registering anything.
+  const notifyModels = () => {
+    try { ctx.emit?.('llm/models-updated', name); }
+    catch { /* Advisory notification; do not log another listener's error. */ }
+  };
   ctx.effect(() => {
-    const adapter = createAdapter(LlmAdapter, ctx, { binary, idleTimeoutMs });
+    const adapter = createAdapter(LlmAdapter, ctx, readOptions);
     let unregister;
     let commandScope;
     const dispose = async () => {
@@ -43,13 +58,19 @@ export function apply(ctx, config = {}) {
       unregister = ctx.llm.registerAdapter([name], adapter);
       const command = {
         name: 'agy-cli-status',
-        description: 'Refresh the Antigravity CLI model catalog and report its size.',
+        description: 'Refresh the Antigravity CLI model catalog and report local component information.',
         recordInput: false,
-        async handler({ signal }) {
-          const models = await adapter.refreshCatalog(signal);
-          signal?.throwIfAborted();
-          ctx.emit?.('llm/models-updated', name);
-          return { kind: 'success', text: `Antigravity CLI models available: ${models.length}.` };
+        async handler({ signal } = {}) {
+          const { models, agentInfo } = await adapter.refreshCatalogStatus(signal);
+          signal?.throwIfAborted?.();
+          notifyModels();
+          const lines = [
+            `Antigravity CLI models available: ${models.length}.`,
+            `本机插件：${metadata.name}/${metadata.version} (DSH 进程：os_type=${process.platform}; arch=${process.arch})`,
+          ];
+          // The adapter returns only the validated identity from this handshake.
+          if (agentInfo) lines.push(`本机 ACP：${agentInfo.name}/${agentInfo.version}`);
+          return { kind: 'success', text: lines.join('\n') };
         },
       };
       if (typeof ctx.inject === 'function') {
@@ -64,4 +85,9 @@ export function apply(ctx, config = {}) {
 
     return dispose;
   }, 'native Antigravity CLI provider');
+
+  // The Loader notifies only this fiber and only after committing effective changes.
+  ctx.on?.('loader/volatile-update', paths => {
+    if (Array.isArray(paths) && paths.some(path => path?.length === 1 && path[0] === 'binary')) notifyModels();
+  });
 }

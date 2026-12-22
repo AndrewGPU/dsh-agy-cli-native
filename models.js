@@ -31,11 +31,11 @@ function findOption(configOptions, ids, categories) {
 }
 
 function configModel(result) {
-  return findOption(result.configOptions, ['model'], ['model']);
+  return findOption(result?.configOptions, ['model'], ['model']);
 }
 
 function configEffort(result) {
-  return findOption(result.configOptions, ['thought_level'], ['thought_level', 'thought']);
+  return findOption(result?.configOptions, ['thought_level'], ['thought_level', 'thought']);
 }
 
 function modelChoices(result) {
@@ -44,17 +44,42 @@ function modelChoices(result) {
   return choices(result.models?.availableModels, 'modelId');
 }
 
-const effortOrder = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+function effortChoices(option) {
+  const entries = option?.type === 'select' ? choices(option.options) : new Map();
+  for (const [id, choice] of entries) {
+    // Efforts are opaque ACP values, not a fixed DSH vocabulary. Keep them
+    // unchanged, but don't expose whitespace or control codes as selectors.
+    if (/[\s\p{Cc}\p{Cf}]/u.test(id)) entries.delete(id);
+    else {
+      if (!choice.name.trim() || /[\p{Cc}\p{Bidi_Control}]/u.test(choice.name)) choice.name = id;
+      if (/[\p{Cc}\p{Bidi_Control}]/u.test(choice.description ?? '')) delete choice.description;
+    }
+  }
+  return entries;
+}
 
 function reasoning(result) {
   const option = configEffort(result);
-  if (option?.type !== 'select') return undefined;
-  const efforts = [...choices(option.options).values()];
-  // Known sizes are least to greatest in DSH; prefer agent order for opaque vocabularies.
-  if (efforts.every(effort => effortOrder.includes(effort.id))) {
-    efforts.sort((a, b) => effortOrder.indexOf(a.id) - effortOrder.indexOf(b.id));
-  }
-  return efforts.length ? { efforts } : undefined;
+  if (!option || rows(result?.configOptions).filter(row => row?.id === option.id).length !== 1) return undefined;
+  const available = effortChoices(option);
+  // ACP reports the session's current value, not a declared model default.
+  // Leaving defaultEffort unset keeps the CLI's own default for new prompts.
+  return available.size ? { efforts: [...available.values()] } : undefined;
+}
+
+function confirmedOption(result, configId, value) {
+  const matching = rows(result?.configOptions).filter(row => row?.id === configId);
+  const option = matching[0];
+  return matching.length === 1 && option?.type === 'select' && option.currentValue === value && choices(option.options).has(value);
+}
+
+function statusAgentInfo(info) {
+  const name = info?.name;
+  const version = info?.version;
+  if (typeof name !== 'string' || name.length > 80 || !/^[a-z0-9][a-z0-9 ._+-]*$/i.test(name) ||
+      typeof version !== 'string' || version.length > 48 ||
+      !/^v?\d+(?:\.\d+)*(?:-[a-z0-9]+(?:[.-][a-z0-9]+)*)?(?:\+[a-z0-9]+(?:[.-][a-z0-9]+)*)?$/i.test(version)) return undefined;
+  return { name, version };
 }
 
 /** Set up an ACP v1 client session. Authentication remains entirely with the local CLI. */
@@ -86,14 +111,46 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   }
   const { sessionId } = session;
   const modalities = capabilities.image === true ? ['text', 'image'] : ['text'];
-  // Discovery is read-only. The thought-level options belong to the initial
-  // current model; peers are validated after selection during a prompt.
-  const current = configModel(session)?.currentValue ?? session.models?.currentModelId;
-  const metadata = reasoning(session);
-  const models = [...modelChoices(session).values()].map(model => ({
-    ...model, provider: PROVIDER, inputModalities: [...modalities],
-    ...(model.id === current && metadata ? { reasoning: metadata } : {}),
-  }));
+  const agentInfo = statusAgentInfo(init.agentInfo);
+
+  // Use only in a disposable catalog session: this changes its model, never
+  // its effort, and does not send a prompt. Never reuse another model's options.
+  async function discoverCatalog(signal) {
+    signal?.throwIfAborted();
+    const option = configModel(session);
+    const current = option ? option.currentValue : session.models?.currentModelId;
+    const models = [...modelChoices(session).values()].map(model => ({
+      ...model, provider: PROVIDER, inputModalities: [...modalities],
+    }));
+    const initial = (!option || confirmedOption(session, option.id, current)) && models.find(row => row.id === current);
+    const initialReasoning = initial && reasoning(session);
+    if (initialReasoning) initial.reasoning = initialReasoning;
+    const catalog = { models, ...(agentInfo && { agentInfo }) };
+    if (option?.type !== 'select') return catalog;
+
+    for (const row of models) {
+      signal?.throwIfAborted();
+      if (row === initial) continue;
+      let reply;
+      try {
+        reply = await rpc.request('session/set_config_option', { sessionId, configId: option.id, value: row.id }, { signal });
+      } catch (err) {
+        signal?.throwIfAborted();
+        // A refusal is local to this model, except that an unsupported setter
+        // means there is no way to read further peers. Transport/abort is fatal.
+        if (err?.code !== 'RPC_REJECTED' || err.rpcCode === -32800 || rpc.closed) throw err;
+        if (err.rpcCode === -32601) break;
+        continue;
+      }
+      signal?.throwIfAborted();
+      // The matching RPC response owns this config snapshot. Uncorrelated
+      // session/update notifications (including late ones) cannot substitute.
+      if (!confirmedOption(reply, option.id, row.id) || configModel(reply)?.id !== option.id) continue;
+      const metadata = reasoning(reply);
+      if (metadata) row.reasoning = metadata;
+    }
+    return catalog;
+  }
 
   let activeModel = configModel(session)?.currentValue ?? session.models?.currentModelId;
   let initialEffort;
@@ -104,19 +161,17 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   };
   const confirmedEffort = value => {
     const option = configEffort(session);
-    return modelConfirmed() && option?.type === 'select' && option.currentValue === value && choices(option.options).has(value);
+    return modelConfirmed() && option?.currentValue === value && effortChoices(option).has(value);
   };
   const defaultEffort = () => {
-    const option = configEffort(session);
-    return initialEffort !== undefined && modelConfirmed() && option?.type === 'select' &&
-      choices(option.options).has(initialEffort) ? initialEffort : undefined;
+    return initialEffort !== undefined && modelConfirmed() &&
+      effortChoices(configEffort(session)).has(initialEffort) ? initialEffort : undefined;
   };
 
   async function setConfigOption(option, value, signal, expectedModel) {
     const reply = await rpc.request('session/set_config_option', { sessionId, configId: option.id, value }, { signal });
     signal?.throwIfAborted();
-    const current = rows(reply?.configOptions).find(row => row?.id === option.id);
-    if (current?.type !== 'select' || current.currentValue !== value || !choices(current.options).has(value)) {
+    if (!confirmedOption(reply, option.id, value)) {
       throw error('AGY_CONFIG_REJECTED', 'The local agy CLI did not confirm the requested ACP option.');
     }
     const reported = configModel(reply)?.currentValue;
@@ -128,7 +183,6 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
 
   async function select(model, reasoningEffort, signal) {
     signal?.throwIfAborted();
-    let modelSwitched = false;
     const expectedModel = model ?? activeModel;
     if (model !== undefined) {
       if (!modelChoices(session).has(model)) {
@@ -138,21 +192,21 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       if (option) {
         if (option.currentValue !== model) {
           await setConfigOption(option, model, signal, expectedModel);
-          modelSwitched = true;
         }
       } else if (session.models?.currentModelId !== model) {
         // Older ACP agents may expose only the legacy model list and setter.
         await rpc.request('session/set_model', { sessionId, modelId: model }, { signal });
         signal?.throwIfAborted();
-        session = { ...session, models: { ...session.models, currentModelId: model } };
+        // The legacy acknowledgement does not confirm options for this model.
+        // In particular, an effort reported for the previous model is stale.
+        session = { ...session, configOptions: [], models: { ...session.models, currentModelId: model } };
       }
       activeModel = model;
       if (initialEffort === undefined) {
         const currentModel = configModel(session);
         const currentEffort = configEffort(session);
         if (currentModel?.type === 'select' && currentModel.currentValue === model &&
-            currentEffort?.type === 'select' && text(currentEffort.currentValue) &&
-            choices(currentEffort.options).has(currentEffort.currentValue)) {
+            effortChoices(currentEffort).has(currentEffort?.currentValue)) {
           initialEffort = currentEffort.currentValue;
         }
       }
@@ -160,14 +214,12 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     if (reasoningEffort !== undefined) {
       // Re-check after setting the model: the agent may return different effort options now.
       const option = configEffort(session);
-      if (option?.type !== 'select' || !choices(option.options).has(reasoningEffort)) {
+      if (!effortChoices(option).has(reasoningEffort)) {
         throw error('AGY_EFFORT_UNAVAILABLE', 'The requested reasoning effort is not selectable in the local agy CLI session.');
       }
       if (option.currentValue !== reasoningEffort) await setConfigOption(option, reasoningEffort, signal, expectedModel);
     }
-    const selected = modelSwitched ? configModel(session) : undefined;
-    return selected?.type === 'select' && selected.currentValue === model ? reasoning(session) : undefined;
   }
 
-  return { sessionId, capabilities, models, select, defaultEffort, confirmedEffort };
+  return { sessionId, capabilities, discoverCatalog, select, defaultEffort, confirmedEffort };
 }
