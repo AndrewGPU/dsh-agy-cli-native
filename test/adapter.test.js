@@ -997,8 +997,11 @@ function resumeToolHost() {
   };
 }
 
-for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift', 'effort-switch', 'effort-restore']) {
-  test({ confirmed: 'MCP resume rotates bridge on the same CLI and sends only incremental history',
+for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift',
+  'effort-switch', 'effort-restore', 'schema-change', 'history-change']) {
+  test({ confirmed: 'MCP resume rotates bridge with equivalent tools and sends only incremental history after tool updates',
+    'schema-change': 'MCP reopens when the caller edits a nested tool schema in place',
+    'history-change': 'MCP reopens when a nested tool history addition changes in place',
     unconfirmed: 'unconfirmed MCP resume cold-rebuilds once before prompt with complete history',
     unlisted: 'MCP resume without pre-bind tools/list cold-rebuilds before prompt',
     'no-effort': 'MCP resume without requested effort or thought_level sends only incremental history',
@@ -1060,8 +1063,15 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
     }`, async ({ stream, transcript }) => {
       const firstSignal = new AbortController().signal;
       const firstStep = await host.bind(firstSignal);
+      const tools = [structuredClone(host.tool)];
+      const toolHistory = { tools: [{ ...structuredClone(host.tool), name: 'retired' }],
+        updates: [{ messageId: 'change', additions: structuredClone(tools) }] };
+      const input = [user('alpha')];
+      if (mode === 'confirmed') input.push({ id: 'change', role: 'developer', content: [
+        { type: 'tool-removal', toolName: 'retired' }, { type: 'tool-addition', toolName: 'eligible' },
+      ] });
       const first = await collect(stream('alpha', {
-        signal: firstSignal, tools: [host.tool],
+        signal: firstSignal, tools, toolHistory, messages: input,
         ...(effortMode ? { model: 'fake-pro', ...(mode === 'effort-restore' ? { reasoningEffort: 'max' } : {}) } : {}),
       }));
       assert.equal(first.find(event => event.type === 'text-delta')?.text, 'visible-one');
@@ -1071,18 +1081,24 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       assert.notEqual(secondSignal, firstSignal);
       assert.notEqual(secondStep, firstStep);
       assert.equal(secondStep.declarations[0], firstStep.declarations[0]);
-      const history = [user('alpha'), message('assistant', 'visible-one'), user('beta')];
-      const second = await collect(stream('beta', {
-        signal: secondSignal, tools: [host.tool], messages: history,
+      const history = [...input, message('assistant', 'visible-one'), user('beta')];
+      const next = mode.endsWith('-change') ? { tools, toolHistory } : structuredClone({ tools, toolHistory });
+      if (mode === 'schema-change') next.tools[0].parameters.properties = { query: { type: 'string' } };
+      if (mode === 'history-change') next.toolHistory.updates[0].additions[0].parameters.title = 'changed';
+      if (mode === 'no-effort') Object.setPrototypeOf(next.tools[0].parameters, null);
+      const pending = collect(stream('beta', {
+        signal: secondSignal, ...next, messages: history,
         ...(effortMode ? { model: 'fake-pro', ...(mode === 'effort-switch' ? { reasoningEffort: 'max' } : {}) } : {}),
       }));
+      next.tools[0].parameters.type = 'invalid'; // Must not alter the in-flight bridge's schema.
+      const second = await pending;
       assert.equal(second.find(event => event.type === 'text-delta')?.text, 'visible-two');
       assert.deepEqual(second.at(-1), { type: 'finish', reason: { kind: 'stop' } });
       const rows = await transcript();
       const opens = rows.filter(row => row.method === 'session/new');
       const resumes = rows.filter(row => row.method === 'session/resume');
       const prompts = rows.filter(row => row.method === 'session/prompt');
-      const preRejected = mode === 'no-effort-bad';
+      const preRejected = ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
       assert.equal(resumes.length, preRejected ? 0 : 1);
       assert.equal(prompts.length, 2, 'no speculative or duplicate prompt');
       const cold = !['confirmed', 'no-effort', 'effort-switch', 'effort-restore'].includes(mode);
@@ -1101,6 +1117,10 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       assert.equal(firstText.split(guidance).length, 2);
       assert.equal(secondText.split(guidance).length, 2);
       assert.match(secondText, /beta/);
+      if (mode === 'confirmed') {
+        assert.match(firstText, /retired/);
+        assert.doesNotMatch(secondText, /retired/);
+      }
       if (cold) {
         assert.match(secondText, /\[Past user\][\s\S]*alpha/);
         assert.match(secondText, /\[Past assistant\][\s\S]*visible-one/);

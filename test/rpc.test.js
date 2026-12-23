@@ -63,7 +63,7 @@ test('defaults launch agy with privacy flag and no inherited API key', posix, as
   await rpc.close();
 });
 
-test('ACP handshake declares only a fixed privacy client label', posix, async (t) => {
+test('ACP handshake omits optional clientInfo', posix, async (t) => {
   const { rpc, cwd } = await start(t);
   const sent = [];
   const adapter = { request(method, params, options) {
@@ -73,7 +73,6 @@ test('ACP handshake declares only a fixed privacy client label', posix, async (t
   await openSession(adapter, { cwd });
   assert.deepEqual(sent[0], { method: 'initialize', params: {
     protocolVersion: 1, clientCapabilities: {},
-    clientInfo: { name: 'antigravity/hub', version: '2.42.0' },
   } });
 });
 

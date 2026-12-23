@@ -99,10 +99,38 @@ function normalizeAssistantContent(role, content) {
   return normalized;
 }
 
+const validToolName = name => typeof name === 'string' && name.trim().length > 0;
+
+// DSH may append one pure tool update message after the current user.
+// This identifies a request, not an allowed incremental tail.
+function requestUserIndex(messages, end = messages.length) {
+  const last = messages[end - 1];
+  if (last?.role === 'user') return end - 1;
+  if (end < 2 || last?.role !== 'developer' || messages[end - 2]?.role !== 'user'
+      || !Array.isArray(last.content) || !last.content.length) return -1;
+  for (const block of last.content) {
+    if ((block?.type !== 'tool-addition' && block?.type !== 'tool-removal') || !validToolName(block.toolName)) return -1;
+  }
+  return end - 2;
+}
+
+// Keep the same run boundaries for replay and history verification.
+function toolUpdateNames(role, blocks, start) {
+  if (role !== 'developer') return;
+  const names = [];
+  const type = blocks[start].type;
+  for (let i = start; i < blocks.length && blocks[i]?.type === type; i++) {
+    const name = blocks[i].toolName;
+    if (!validToolName(name)) return;
+    names.push(name);
+  }
+  return names;
+}
+
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, { attachments, capabilities, signal } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
-  const current = messages.at(-1)?.role === 'user' ? messages.length - 1 : -1;
+  const current = requestUserIndex(messages);
   const plain = messages.length === 1 && current === 0;
   const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT } };
   const prompt = [];
@@ -132,7 +160,9 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
         break;
     }
     if (role !== 'system' && role !== 'developer') leading = false;
-    for (const block of normalizeAssistantContent(role, content)) {
+    const blocks = normalizeAssistantContent(role, content);
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i];
       switch (block?.type) {
         case 'text':
           if (typeof block.text !== 'string') throw new TypeError('Invalid DSH text block.');
@@ -149,10 +179,14 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
           }
           parts.push(text(`[Historical tool call ${JSON.stringify(block.name)} (id ${JSON.stringify(block.id)}); context only]\n${block.arguments}`));
           break;
-        case 'tool-addition': case 'tool-removal':
-          if (role !== 'developer' || typeof block.toolName !== 'string') throw new TypeError('Invalid DSH tool update.');
-          parts.push(text(`[Historical ${block.type} ${JSON.stringify(block.toolName)}; no ACP tool configuration change]`));
+        case 'tool-addition': case 'tool-removal': {
+          const names = toolUpdateNames(role, blocks, i);
+          if (!names) throw new TypeError('Invalid DSH tool update.');
+          const encoded = JSON.stringify(names.length === 1 ? names[0] : names);
+          parts.push(text(`[Historical ${block.type} ${encoded}; no ACP tool configuration change]`));
+          i += names.length - 1;
           break;
+        }
         default:
           throw new TypeError('Unsupported DSH content block.');
       }
@@ -177,7 +211,9 @@ function updateInputHash(hash, message, leading) {
   if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) return false;
   if (role === 'tool' && (typeof toolCallId !== 'string' || !toolCallId)) return false;
   const visible = [];
-  for (const block of normalizeAssistantContent(role, content)) {
+  const blocks = normalizeAssistantContent(role, content);
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
     switch (block?.type) {
       case 'text':
         if (typeof block.text !== 'string') return false;
@@ -195,10 +231,13 @@ function updateInputHash(hash, message, leading) {
         if (role !== 'assistant' || ![block.id, block.name, block.arguments].every(v => typeof v === 'string')) return false;
         visible.push(['tool-call', block.id, block.name, block.arguments]);
         break;
-      case 'tool-addition': case 'tool-removal':
-        if (role !== 'developer' || typeof block.toolName !== 'string') return false;
-        visible.push([block.type, block.toolName]);
+      case 'tool-addition': case 'tool-removal': {
+        const names = toolUpdateNames(role, blocks, i);
+        if (!names) return false;
+        visible.push([block.type, names]);
+        i += names.length - 1;
         break;
+      }
       default:
         return false;
     }
@@ -225,7 +264,7 @@ function inputHash(messages, end, start = 0, hash = createHash('sha256'), leadin
 
 /** Save only counts and digests, using the full input and exact visible output. */
 export function snapshot(messages, assistantText) {
-  if (!Array.isArray(messages) || messages.at(-1)?.role !== 'user'
+  if (!Array.isArray(messages) || requestUserIndex(messages) < 0
       || typeof assistantText !== 'string' || !assistantText.length) return;
   const input = inputHash(messages, messages.length)?.digest('hex');
   if (input) return Object.freeze({ count: messages.length, input, output: digest(assistantText) });
@@ -237,15 +276,27 @@ export function snapshotPrepared(prepared, assistantText) {
   return Object.freeze({ count: prepared.count, input: prepared.input, output: digest(assistantText) });
 }
 
+function isHiddenAssistant(message) {
+  if (message?.role !== 'assistant' || !Array.isArray(message.content)) return false;
+  for (const block of message.content) {
+    if (block?.type !== 'reasoning' && block?.type !== 'thinking') return false;
+  }
+  return true;
+}
+
 /** Validate an existing session and hash the new full input in one pass. */
 export function prepareHistory(messages, previous) {
   const count = previous?.count;
   if (!Array.isArray(messages) || !Number.isSafeInteger(count) || count < 1 || messages.length < 3
       || typeof previous.input !== 'string' || typeof previous.output !== 'string') return;
-  let assistantIndex = messages.length - 1;
-  while (assistantIndex > 0 && messages[assistantIndex]?.role === 'user') assistantIndex--;
-  if (assistantIndex < 1 || assistantIndex === messages.length - 1
-      || messages[assistantIndex - 1]?.role !== 'user') return;
+  let firstNewUser = messages.length;
+  while (firstNewUser > 0 && messages[firstNewUser - 1]?.role === 'user') firstNewUser--;
+  if (firstNewUser === messages.length) return;
+  let assistantIndex = firstNewUser - 1;
+  while (assistantIndex > 0 && isHiddenAssistant(messages[assistantIndex])) assistantIndex--;
+  let prevEnd = assistantIndex;
+  while (prevEnd > 0 && isHiddenAssistant(messages[prevEnd - 1])) prevEnd--;
+  if (prevEnd < 1 || requestUserIndex(messages, prevEnd) < 0) return;
   const assistant = messages[assistantIndex];
   if (assistant?.role !== 'assistant' || !Array.isArray(assistant.content)) return;
   const parts = [];
@@ -255,11 +306,11 @@ export function prepareHistory(messages, previous) {
     parts.push(block.text);
   }
   if (digest(parts.join('')) !== previous.output) return;
-  const hash = inputHash(messages, assistantIndex);
+  const hash = inputHash(messages, prevEnd);
   if (!hash || hash.copy().digest('hex') !== previous.input) return;
-  // assistantIndex follows a verified user message, so leading context has already ended.
-  if (!inputHash(messages, messages.length, assistantIndex, hash, false)) return;
-  return Object.freeze({ length: assistantIndex + 1, count: messages.length, input: hash.digest('hex'), [preparedMarker]: true });
+  // prevEnd follows a verified user message, so leading context has already ended.
+  if (!inputHash(messages, messages.length, prevEnd, hash, false)) return;
+  return Object.freeze({ length: firstNewUser, count: messages.length, input: hash.digest('hex'), [preparedMarker]: true });
 }
 
 /** Skip the verified input and the assistant response already in the ACP session. */

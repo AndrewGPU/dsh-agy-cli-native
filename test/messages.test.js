@@ -4,6 +4,7 @@ import { buildPrompt, prefixLength, prepareHistory, snapshot, snapshotPrepared }
 
 const text = text => ({ type: 'text', text });
 const user = (...content) => ({ role: 'user', content });
+const dev = (...content) => ({ role: 'developer', content });
 const image = {
   type: 'image',
   attachment: { attachmentId: `sha256:${'a'.repeat(64)}`, mediaType: 'image/png', bytes: 3, width: 1, height: 1 },
@@ -179,6 +180,58 @@ test('prefix reuse accepts projected tool and developer history but checks every
   }
 });
 
+test('only one pure developer tool update may follow the verified previous user', async () => {
+  const first = user(image, text('question'));
+  const add = { type: 'tool-addition', toolName: 'lookup' };
+  const remove = { type: 'tool-removal', toolName: 'old' };
+  const updates = dev(add, remove);
+  const answer = { role: 'assistant', content: [text('answer')] };
+  const next = user(text('next'));
+  const previous = snapshot([first, updates], 'answer');
+  const replay = [first, updates, answer, next];
+  const prepared = prepareHistory(replay, previous);
+  assert.equal(prepared?.length, 3);
+  assert.deepEqual(snapshotPrepared(prepared, 'done'), snapshot(replay, 'done'));
+  assert.equal(prefixLength([...replay, updates], previous), 0);
+  assert.equal(prefixLength([first, updates, answer, updates, next], previous), 0);
+  assert.equal(prefixLength([first, updates, { ...answer, content: [text('changed')] }, next], previous), 0);
+  assert.equal(prefixLength([first, dev(remove, add), answer, next], previous), 0);
+  let reads = 0;
+  const options = { capabilities: { image: true }, attachments: { readImageRequest() {
+    reads++;
+    return { data: Uint8Array.of(1), mediaType: 'image/png' };
+  } } };
+  const prompt = await buildPrompt([first, updates], options);
+  assert.deepEqual(prompt.slice(0, 2), [text('[Current user]\n'), { type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
+  assert.match((await buildPrompt(replay, options))[0].text, /Past user.*historical attachment/s);
+  for (const invalid of [[updates], [first, updates, updates], [first, dev()],
+    [first, dev(add, text('mixed'))], [first, dev(add, remove, { type: 'thinking' })]]) {
+    assert.equal(snapshot(invalid, 'answer'), undefined);
+    assert.equal(prefixLength([...invalid, answer, next], previous), 0);
+    await buildPrompt(invalid, options);
+  }
+  for (const invalid of [{ ...updates, role: 'system' }, dev(add, { ...add, toolName: '' }),
+    dev({ ...remove, toolName: 1 }), dev({ type: 'unknown' }), { ...updates, content: [, add] }]) {
+    assert.equal(snapshot([first, invalid], 'answer'), undefined);
+    await assert.rejects(buildPrompt([first, invalid], options), TypeError);
+  }
+  assert.equal(reads, 1);
+});
+
+test('historical tool lists preserve order, escaping, duplicates and run boundaries', async () => {
+  const add = toolName => ({ type: 'tool-addition', toolName });
+  const remove = toolName => ({ type: 'tool-removal', toolName });
+  const names = ['b', 'a"\n', 'b'];
+  const note = (type, names) => `[Historical tool-${type} ${JSON.stringify(names)}; no ACP tool configuration change]`;
+  assert.deepEqual(await buildPrompt([
+    dev(...names.map(add), remove('x'), remove('y'), text('middle'), remove('z')), dev(remove('w')),
+  ]), [
+    text('[developer context]\n' + note('addition', names)), text(note('removal', ['x', 'y'])), text('middle'),
+    text(note('removal', 'z')), text('\n\n[developer context]\n' + note('removal', 'w')),
+  ]);
+  await assert.rejects(buildPrompt([dev(add('valid'), add(null))]), /Invalid DSH tool update/);
+});
+
 test('three-round reuse treats assistant text resegmentation like cold replay', async () => {
   const assistant = (...content) => ({ role: 'assistant', content });
   const first = [user(text('one'))];
@@ -256,5 +309,28 @@ test('prefix reuse skips hidden reasoning and metadata without weakening header 
     const changed = structuredClone(replay);
     mutate(changed);
     assert.equal(prefixLength(changed, previous), 0);
+  }
+});
+
+test('prepareHistory skips hidden assistant messages around the previous answer', () => {
+  const assistant = (...content) => ({ role: 'assistant', content });
+  const hidden = [assistant(), assistant({ type: 'reasoning', text: 'r' }, { type: 'thinking' })];
+  const first = [user(text('one')), dev({ type: 'tool-addition', toolName: 'lookup' })];
+  const s1 = snapshot(first, 'a1');
+  const prev = [...first, ...hidden, assistant(text('a1')), ...hidden];
+  const second = [...prev, user(text('two')), user(text('two-b'))];
+  const p2 = prepareHistory(second, s1);
+  assert.equal(p2?.length, prev.length);
+  const s2 = snapshotPrepared(p2, 'a2');
+  assert.deepEqual(s2, snapshot(second, 'a2'));
+  const prev3 = [...second, assistant({ type: 'thinking' }), assistant(text('a2')), assistant()];
+  const third = [...prev3, user(text('three'))];
+  const p3 = prepareHistory(third, s2);
+  assert.equal(p3?.length, prev3.length);
+  assert.deepEqual(snapshotPrepared(p3, 'a3'), snapshot(third, 'a3'));
+  const sparse = { role: 'assistant', content: [,] };
+  for (const extra of [assistant(text('')), assistant(image), sparse]) {
+    assert.equal(prefixLength([...first, extra, assistant(text('a1')), user(text('two'))], s1), 0);
+    assert.equal(prefixLength([...first, assistant(text('a1')), extra, user(text('two'))], s1), 0);
   }
 });

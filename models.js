@@ -1,7 +1,5 @@
 const PROVIDER = 'agy-cli-native';
 const PROTOCOL_VERSION = 1;
-// Fixed protocol label: do not include local account, machine name, or host OS.
-const CLIENT_INFO = Object.freeze({ name: 'antigravity/hub', version: '2.42.0' });
 const text = value => typeof value === 'string' && value.length > 0;
 const rows = value => Array.isArray(value) ? value : [];
 
@@ -116,7 +114,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   if (!Array.isArray(mcpServers) || mcpServers.some(server => server?.type !== 'http')) {
     throw new TypeError('Only HTTP MCP servers are supported by this adapter.');
   }
-  const init = await rpc.request('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {}, clientInfo: CLIENT_INFO }, { signal });
+  const init = await rpc.request('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: {} }, { signal });
   signal?.throwIfAborted();
   if (init?.protocolVersion !== PROTOCOL_VERSION) {
     throw error('AGY_PROTOCOL_MISMATCH', 'The local agy CLI did not negotiate ACP v1.');

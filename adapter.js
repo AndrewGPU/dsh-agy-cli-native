@@ -454,7 +454,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     let streamError;
     let done = false;
     let wake;
-    const notify = () => wake?.();
+    let scoped;
+    const notify = () => {
+      const resolve = wake;
+      wake = undefined;
+      resolve?.();
+    };
     const release = () => { if (activeKeys.get(key) === signal) activeKeys.delete(key); };
     const onAbort = () => {
       if (entry) void close(entry).catch(() => {}).finally(release);
@@ -480,9 +485,18 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const messages = snapshotMessages(options.system ? [
         { role: 'system', content: [{ type: 'text', text: options.system }] }, ...options.messages,
       ] : options.messages);
-      const settings = structuredClone({ model: options.model, effort: options.reasoningEffort,
-        tools: options.tools ?? [], toolHistory: options.toolHistory });
-      const request = context && { context, options: { ...options, tools: settings.tools } };
+      const rawSettings = { model: options.model, effort: options.reasoningEffort,
+        tools: options.tools ?? [], toolHistory: options.toolHistory };
+      const sameToolOwner = !rawSettings.tools.length ||
+        (entry?.resumableTools && context?.agent === entry.agentRef?.deref() &&
+          hostSession === entry.hostSessionRef?.deref() && typeof entry.session?.resume === 'function');
+      // Compare before yielding; only the private snapshot may survive the turn.
+      const settings = entry && !entry.rpc.closed && sameToolOwner && isDeepStrictEqual(entry.settings, rawSettings)
+        ? entry.settings : structuredClone(rawSettings);
+      const request = context && { context, options: {
+        provider: options.provider, sessionId: options.sessionId, purpose: options.purpose,
+        signal: options.signal, tools: settings.tools,
+      } };
       let skip = 0;
       let preparedHistory;
       let updateEffort = false;
@@ -491,10 +505,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       let targetEffort;
       if (entry) {
         if (!entry.rpc.closed) {
+          // Cloning can normalize prototypes even when raw settings differed.
           const sameSettings = isDeepStrictEqual(entry.settings, settings);
-          const sameToolOwner = !settings.tools.length ||
-            (entry.resumableTools && context?.agent === entry.agentRef?.deref() &&
-              hostSession === entry.hostSessionRef?.deref() && typeof entry.session?.resume === 'function');
           restoring = !sameSettings && settings.effort === undefined;
           targetEffort = nonempty(settings.effort) ? settings.effort
             : restoring ? entry.session?.defaultEffort?.() : undefined;
@@ -514,7 +526,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         }
       }
       if (!entry) entry = await takeWarm(key, backend, signal, settings.tools) ?? await newEntry(key, backend, signal, settings);
-      let scoped = AbortSignal.any([signal, entry.controller.signal]);
+      scoped = AbortSignal.any([signal, entry.controller.signal]);
       if (updateEffort) {
         try {
           await waitFor(entry.session.select(undefined, targetEffort, scoped), scoped);
@@ -576,6 +588,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       if (entry.bridge) prompt.unshift({ type: 'text', text:
         `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` });
       bindBridge(entry, request, scoped, sessionId);
+      scoped.addEventListener('abort', notify, { once: true });
 
       const queue = [];
       const visible = [];
@@ -637,8 +650,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         ensureRunning(scoped);
         if (!queue.length) {
           if (done) break;
-          await waitFor(new Promise(resolve => { wake = resolve; }), scoped);
-          wake = undefined;
+          await new Promise(resolve => { wake = resolve; });
           continue;
         }
         for (const delta of queue.splice(0)) {
@@ -682,6 +694,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       throw safeFailure(streamError ?? error, signal);
     } finally {
       signal.removeEventListener('abort', onAbort);
+      scoped?.removeEventListener('abort', notify);
       try {
         if (entry) {
           if (committed && !disposed && !signal.aborted && !entry.closing && entry.backend === currentConfig.backend) {

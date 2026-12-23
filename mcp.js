@@ -122,6 +122,110 @@ function toolCatalog(tools, declarations) {
   return result;
 }
 
+const CATALOG_COMPACT_BYTES = 60 * 1024;
+const KEEP_PARAM_NAME = /(?:sandbox|permission|justif|approv|authoriz|consent|bypass|escalat|danger|confirm|force|secret|credential|password|protect|unsafe|destructiv|elevat|sudo)/i;
+const SAFETY_TEXT = /\b(?:sandbox\w*|permission\w*|justif\w*|approv\w*|authoriz\w*|consent|bypass\w*|escalat\w*|danger(?:ous)?|confirm(?:ed|ing|ation|s)?|force|must|never|do(?:n't|\s+not)|should(?:\s+not|n't)|shall\s+not|cannot|can't|forbid\w*|prohibit\w*|disallow\w*|den(?:y|ied|ial|ies)|refus\w*|untrusted|protect(?:ed|ion|s)?|before\s+any|wider\s+access|only\s+after|rolled\s+back|rollback|unsafe|destructiv\w*|irreversibl\w*|secret\w*|credential\w*|password\w*|private\s+key|api\s+key|warning|caution|privileg\w*|sudo|elevat\w*|not\s+instructions|as\s+data|does\s+not\s+retract|can\s+execute|affects?\s+every\s+session)\b|沙箱|权限|授权|审批|批准|确认|同意|必须|禁止|严禁|不得|不要|请勿|切勿|危险|风险|受保护|不可信|不可逆|不可回滚|副作用|删除前|移动前|覆盖前|绕过|越权|提权|密钥|凭据|凭证|密码|敏感|机密|隐私|安全|警告|强制/i;
+const MAX_SCHEMA_DEPTH = 5;
+const KEEP_FULL_TOOLS = new Set(['bash', 'ops_glob', 'ops_grep', 'dsh_browser_do']);
+const KEEP_USAGE_RULES = {
+  cua_run_code: /\b(?:inspect|await|cleanup|clean\s+up|retry|retries|re-run|rollback|revert|undo|cancel\w*|release\w*|stale|state|observe|fresh)\b|重试|回滚|清理|取消|释放|观测|状态/i,
+  context_compression_retrieve: /\b(?:rout(?:e|es|ing)|ref|session:\/\/|tailtrim|query|start_line|max_lines|to_file|fallback|match:|clamp\w*|redirected)\b|路由|检索|回源|行号|范围|偏移/i,
+};
+const BOUNDARY = /([.!?])(\s+)|([。！？])(\s*)|(\r?\n[ \t]*\r?\n\s*)|(\r?\n)(?=[ \t]*(?:[-*+]|\d+[.)]|#)[ \t])/g;
+const ABBREV = /(?:^|[\s(\[])(?:e\.g|i\.e|etc|vs|cf|al|approx|ref|fig|dr|mr|mrs|ms)\.$/i;
+const BULLET_LINE = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]/;
+
+function splitSentences(text) {
+  const parts = [];
+  let start = 0, sep = '';
+  for (const m of text.matchAll(BOUNDARY)) {
+    const end = m.index + (m[1] ?? m[3] ?? '').length, next = m.index + m[0].length;
+    if (m[1] === '.') {
+      const k = Math.max(start, m.index - 10), tail = (k > start ? 'x' : '') + text.slice(k, m.index + 1);
+      if (text[m.index - 1] === '.' || ABBREV.test(tail) || (m.index - start <= 12 && /^[ \t]*\d+\.$/.test(text.slice(start, m.index + 1)))) continue;
+    }
+    if (next >= text.length && (m[1] || m[3])) break;
+    const chunk = text.slice(start, end).trim();
+    if (!chunk) continue;
+    const raw = m[2] ?? m[4] ?? m[5] ?? m[6] ?? '';
+    parts.push({ text: chunk, sep });
+    sep = /\r?\n[ \t]*\r?\n/.test(raw) ? '\n\n' : raw.includes('\n') ? '\n' : m[3] ? raw : ' ';
+    start = next;
+  }
+  const last = text.slice(start).trim();
+  if (last) parts.push({ text: last, sep });
+  return parts;
+}
+
+function leadClause(lead) {
+  if (lead.length <= 24) return lead;
+  const cut = /^([^()]{16,}?)(?:\s\(|[:;]\s|[：；]|\s[—–]\s|, (?:including|for example|falling back|such as) )/.exec(lead)?.[1].trimEnd();
+  return cut && cut.length >= 16 ? cut : lead;
+}
+
+function compactDescription(text, usageRule) {
+  const parts = splitSentences(text);
+  if (parts.length === 0) return text;
+  const matches = value => SAFETY_TEXT.test(value) || !!usageRule?.test(value);
+  const lead = parts[0].text;
+  const first = !usageRule && !SAFETY_TEXT.test(lead) && !/[:：]$/.test(lead) ? leadClause(lead) : lead;
+  const kept = [first];
+  let keepTail = matches(lead) && /[:：]$/.test(lead);
+  for (const part of parts.slice(1)) {
+    const cont = keepTail && ((part.sep !== '\n\n' && BULLET_LINE.test(part.text)) || part.sep === ' ' || part.sep === '');
+    const keep = matches(part.text);
+    if (keep || cont) {
+      kept.push(part.sep + part.text);
+      keepTail = (keep && /[:：]$/.test(part.text)) || cont;
+    } else keepTail = false;
+  }
+  if (first !== lead && kept.length > 1 && kept[1].startsWith(' ')) kept[0] += '.';
+  const joined = kept.join('');
+  return joined.length < text.length ? joined : text;
+}
+
+function compactSchema(schema, depth = 0) {
+  if (!record(schema)) return schema;
+  let next = schema;
+  if (depth > 0 && own(schema, 'description') && typeof schema.description === 'string' && !SAFETY_TEXT.test(schema.description)) {
+    const { description: _dropped, ...rest } = schema;
+    next = rest;
+  }
+  if (depth >= MAX_SCHEMA_DEPTH) return next;
+  if (own(schema, 'properties') && record(schema.properties)) {
+    let nextProperties;
+    for (const [name, child] of Object.entries(schema.properties)) {
+      if (!record(child) || KEEP_PARAM_NAME.test(name)) continue;
+      const nextChild = compactSchema(child, depth + 1);
+      if (nextChild === child) continue;
+      nextProperties ??= { ...schema.properties };
+      Object.defineProperty(nextProperties, name, { value: nextChild, enumerable: true, writable: true, configurable: true });
+    }
+    if (nextProperties) {
+      if (next === schema) next = { ...schema };
+      next.properties = nextProperties;
+    }
+  }
+  if (own(schema, 'items') && record(schema.items)) {
+    const nextItems = compactSchema(schema.items, depth + 1);
+    if (nextItems !== schema.items) {
+      if (next === schema) next = { ...schema };
+      next.items = nextItems;
+    }
+  }
+  return next;
+}
+
+// Large MCP catalogs exceed agy's eager tool budget, which drops the largest
+// tools first. The byte threshold is heuristic, not an exact token count.
+function compactLargeCatalog(tools) {
+  if (Buffer.byteLength(JSON.stringify([...tools.values()])) <= CATALOG_COMPACT_BYTES) return;
+  for (const tool of tools.values()) {
+    if (!KEEP_FULL_TOOLS.has(tool.name)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
+    tool.inputSchema = compactSchema(tool.inputSchema);
+  }
+}
+
 function declaredView(context) {
   try { return context.toolSet?.view(context.agent) ?? null; }
   catch { return null; }
@@ -269,8 +373,10 @@ function send(res, status, payload, close = false) {
 
 /** One loopback MCP endpoint, dedicated to a single ACP process and session. */
 export async function createBridge(ctx, toolContext) {
-  // Separate this in-memory catalog from names configured natively in agy.
-  const serverName = `host_${randomBytes(12).toString('hex')}`;
+  // Keep each bridge distinct while leaving 50 of agy's 64 wire characters for the tool name.
+  const serverName = `h${randomBytes(6).toString('base64url')}`;
+  const wirePrefix = `mcp_${serverName}_`;
+  const nameLimit = 64 - wirePrefix.length;
   const path = `/mcp/${randomBytes(24).toString('hex')}`;
   const token = randomBytes(32).toString('hex');
   const expected = Buffer.from(token);
@@ -317,7 +423,20 @@ export async function createBridge(ctx, toolContext) {
     const view = declaredView(context);
     for (const name of tools.keys()) if (!isDeclaredNow(registry, context, name, view, definitions)) tools.delete(name);
     if (signal.aborted || tools.size === 0) return false;
-    const wireTools = new Map([...tools].map(([name, tool]) => [`mcp_${serverName}_${name}`, tool]));
+    compactLargeCatalog(tools);
+    const wireTools = new Map();
+    let serial = 0;
+    for (const tool of tools.values()) {
+      let name = tool.name;
+      if (name.length > nameLimit) {
+        // Reserve every host name, even later declarations. The suffix is unique per lease.
+        do {
+          const suffix = `_${++serial}`;
+          name = tool.name.slice(0, nameLimit - suffix.length) + suffix;
+        } while (context.declarations.has(name));
+      }
+      wireTools.set(wirePrefix + name, tool);
+    }
     const current = { request: { provider, sessionId, purpose, signal: options.signal }, context,
       tools, wireTools, seen: new Map(), grantSequence: 0, acpSessionId, adapterSignal, signal,
       listed: false, withdrawn: false, revocation: new AbortController(), onAbort: () => {
@@ -375,7 +494,12 @@ export async function createBridge(ctx, toolContext) {
     const registry = ctx.get?.('tools');
     const definitions = scopedDefinitions(registry, current.context.agent);
     const view = declaredView(current.context);
-    return [...current.tools.values()].filter(({ name }) => available(current, name, registry, view, definitions));
+    const listed = [];
+    for (const [wireName, tool] of current.wireTools) {
+      if (!available(current, tool.name, registry, view, definitions)) continue;
+      listed.push(tool.name.length <= nameLimit ? tool : { ...tool, name: wireName.slice(wirePrefix.length) });
+    }
+    return listed;
   }
 
   function observe(params) {
@@ -444,7 +568,8 @@ export async function createBridge(ctx, toolContext) {
   async function call(current, grantSequence, params, requestSignal) {
     if (!record(params) || !string(params.name) ||
         (own(params, 'arguments') && !record(params.arguments))) return error(-32602, 'Invalid tool call');
-    if (!live(current) || !current.acpSessionId || !available(current, params.name)) {
+    const tool = current?.wireTools.get(wirePrefix + params.name);
+    if (!live(current) || !current.acpSessionId || !tool || !available(current, tool.name)) {
       return { result: failure('This tool is not available for the current host request.') };
     }
     const { agent, toolSet, toolStep } = current.context;
@@ -455,14 +580,14 @@ export async function createBridge(ctx, toolContext) {
     // arguments, refuse ambiguity, and consume before yielding to other calls.
     const args = params.arguments ?? {};
     const grants = [...current.seen.values()].filter(pending => pending.grant && pending.grant <= grantSequence &&
-      pending.tool.name === params.name && isDeepStrictEqual(pending.args, args));
+      pending.tool === tool && isDeepStrictEqual(pending.args, args));
     if (grants.length !== 1) return { result: failure('This tool call was not authorized by ACP.') };
     const [pending] = grants;
     pending.grant = undefined;
     pending.inflight = new AbortController();
     const signal = AbortSignal.any([current.signal, current.revocation.signal, requestSignal, pending.inflight.signal]);
     const active = registry => !signal.aborted && !pending.finished && live(current) &&
-      available(current, params.name, registry);
+      available(current, tool.name, registry);
     const id = randomUUID();
     try {
       const batch = await agents.withInitiator(agent, async () => {
@@ -471,7 +596,7 @@ export async function createBridge(ctx, toolContext) {
         // Do not pass `log`: MCP calls execute while the assistant response is
         // still streaming, and ToolBatchInput.log is for committed model calls.
         return tools.execute({
-          calls: [{ type: 'tool-call', id, name: params.name, arguments: JSON.stringify(args) }],
+          calls: [{ type: 'tool-call', id, name: tool.name, arguments: JSON.stringify(args) }],
           agent, signal, ...(toolSet === undefined ? {} : { toolSet }), ...(toolStep === undefined ? {} : { toolStep }),
         });
       });
@@ -516,7 +641,7 @@ export async function createBridge(ctx, toolContext) {
       return send(res, 400, { jsonrpc: '2.0', id: validId ? id ?? null : null, ...error(-32600, 'Invalid request') });
     }
     if (id === undefined) {
-      if (message.method === 'notifications/initialized') return send(res, 202);
+      if (message.method === 'notifications/initialized' || message.method === 'notifications/roots/list_changed') return send(res, 202);
       return reject(400);
     }
     const { method, params } = message;

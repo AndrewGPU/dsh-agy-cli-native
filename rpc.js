@@ -240,6 +240,19 @@ export function spawnAgy(_ctx, {
     return cancelled;
   }
 
+  function deliverUpdate(entry, params, sessionId) {
+    if (!pending.has(entry.id) || entry.sessionId !== sessionId) return;
+    if (entry === prompt) arm(entry);
+    const { onUpdate } = entry;
+    if (typeof onUpdate !== 'function') return;
+    try {
+      const result = onUpdate(params);
+      if (result != null && (typeof result === 'object' || typeof result === 'function')) {
+        Promise.resolve(result).catch(() => {});
+      }
+    } catch { /* isolate subscribers from framing and request settlement */ }
+  }
+
   function processFrame(frame) {
     const line = decoder.decode(frame);
     if (!line.trim()) return;
@@ -261,14 +274,13 @@ export function spawnAgy(_ctx, {
         }
       } else if (msg.method === 'session/update' && typeof msg.params?.sessionId === 'string') {
         const { sessionId } = msg.params;
+        if (!pending.size) return;
+        if (pending.size === 1 && prompt) {
+          deliverUpdate(prompt, msg.params, sessionId);
+          return;
+        }
         for (const entry of [...pending.values()]) {
-          if (!pending.has(entry.id) || entry.sessionId !== sessionId) continue;
-          if (entry === prompt) arm(entry);
-          const { onUpdate } = entry;
-          if (typeof onUpdate === 'function') {
-            try { Promise.resolve(onUpdate(msg.params)).catch(() => {}); }
-            catch { /* isolate subscribers from framing and request settlement */ }
-          }
+          deliverUpdate(entry, msg.params, sessionId);
         }
       }
     } else {
