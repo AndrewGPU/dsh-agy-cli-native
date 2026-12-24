@@ -646,6 +646,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const { sessionId, capabilities } = entry.session;
       const prompt = await waitFor(buildPrompt(messages.slice(skip), {
         attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
+        omitSupersededRuntimeContext: key !== undefined && skip === 0,
       }), scoped);
       checkLive(scoped);
       if (!prompt.length) throw failure('AGY_INVALID_REQUEST');

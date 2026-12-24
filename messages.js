@@ -102,14 +102,18 @@ function normalizeAssistantContent(role, content) {
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
 const markedSource = value => typeof value === 'string' && value.trim() !== '';
 
-// One check, and only after kind/form already name a host snapshot or a pure host notice.
-const hostNoticeKinds = new Set(['model-selection', 'plan-mode', 'action-cards']);
+// One pure-text check, only after kind/form name host context; snapshots take the form branch.
+const hostContextForms = new Map([
+  ['model-selection', 'notice'], ['plan-mode', 'notice'], ['action-cards', 'notice'],
+  ['agent-instructions', 'instructions'], ['skill-invocation', 'instructions'],
+  ['skill-catalog', 'catalog'], ['session-reference', 'recall'], ['plugin-reference', 'recall'],
+]);
 function isHostContext(message) {
   if (message?.role !== 'user') return false;
   const kind = message.source?.kind;
   const form = message.source?.form;
   if (!markedSource(kind) || !markedSource(form)) return false;
-  if (!((form === 'snapshot' && kind !== 'user') || (form === 'notice' && hostNoticeKinds.has(kind)))) return false;
+  if (!((form === 'snapshot' && kind !== 'user') || hostContextForms.get(kind) === form)) return false;
   const content = message.content;
   if (!Array.isArray(content) || content.length === 0) return false;
   for (const block of content) {
@@ -117,6 +121,11 @@ function isHostContext(message) {
   }
   return true;
 }
+
+// Only a complete, non-blank pure-text runtime snapshot can supersede an earlier one.
+const isRuntimeContextSnapshot = message => message?.source?.kind === 'runtime-context'
+  && message.source.form === 'snapshot' && isHostContext(message)
+  && message.content.every(block => block.text.trim() !== '');
 
 // Host context may follow the current user, then one pure developer tool update.
 // Stop there. Do not walk past any other role.
@@ -149,16 +158,24 @@ function toolUpdateNames(role, blocks, start) {
 }
 
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
-export async function buildPrompt(messages, { attachments, capabilities, signal } = {}) {
+export async function buildPrompt(messages, {
+  attachments, capabilities, signal, omitSupersededRuntimeContext = false,
+} = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
   const plain = messages.length === 1 && current === 0;
+  // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
+  const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
   const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT } };
   const prompt = [];
   let leading = true;
   signal?.throwIfAborted();
   for (const [index, message] of messages.entries()) {
     signal?.throwIfAborted();
+    if (index < latestRuntimeContext && isRuntimeContextSnapshot(message)) {
+      leading = false; // The skipped user snapshot still ended leading context in the full transcript.
+      continue;
+    }
     const { role, content, toolCallId, isError } = message ?? {};
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) {
       throw new TypeError('Unsupported DSH message format.');
@@ -315,7 +332,7 @@ export function prepareHistory(messages, previous) {
   let firstNewUser = messages.length;
   while (firstNewUser > 0 && messages[firstNewUser - 1]?.role === 'user') firstNewUser--;
   if (firstNewUser === messages.length) return;
-  // A tail of only host snapshots or notices is not a new user turn. A trailing
+  // A tail of only host context is not a new user turn. A trailing
   // developer update still is not one either: the walk above never consumes it.
   if (requestUserIndex(messages) < firstNewUser) return;
   let assistantIndex = firstNewUser - 1;

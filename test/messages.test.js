@@ -123,6 +123,39 @@ test('cold replay coalesces only message prefixes, preserving text and image bou
   }), [text('[Past user]\nbefore'), text('\n\n[Current user]\n'), { type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
 });
 
+test('cold replay omits only superseded pure-text runtime-context snapshots when enabled', async () => {
+  const snap = (kind, body, form = 'snapshot') => ({ role: 'user', content: [text(body)], source: { kind, form } });
+  const old = snap('runtime-context', '<system-reminder>\nold runtime\n</system-reminder>');
+  const cleared = snap('runtime-context', '<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.\n</system-reminder>');
+  const messages = [user(text('one')), old, snap('time-context', 'time snapshot'),
+    snap('model-selection', 'notice snapshot', 'notice'), { role: 'assistant', content: [text('reply')] },
+    user(text('two')), cleared];
+  const enabled = { omitSupersededRuntimeContext: true };
+  const full = await buildPrompt(messages);
+  assert.ok(full.some(block => block.text?.includes('old runtime')));
+  assert.deepEqual(await buildPrompt(messages, enabled),
+    full.filter(block => !block.text?.includes('old runtime')));
+  // A skipped snapshot still ends leading context for later system/developer messages.
+  const later = await buildPrompt([old, { role: 'system', content: [text('system')] },
+    { role: 'developer', content: [text('developer')] }, user(text('three')), snap('runtime-context', 'new')], enabled);
+  assert.deepEqual(later.map(block => block.text), [
+    '[Historical system message — context only]\nsystem',
+    '\n\n[Historical developer message — context only]\ndeveloper',
+    '\n\n[Current user]\nthree', '\n\n[Host context]\nnew',
+  ]);
+  // Blank or mixed runtime snapshots do not supersede an earlier valid one.
+  const mixed = { role: 'user', content: [text('mixed runtime'), { type: 'reasoning', text: 'hidden' }],
+    source: { kind: 'runtime-context', form: 'snapshot' } };
+  const unproven = [user(text('q')), old, snap('runtime-context', ' \n\t '), mixed];
+  assert.deepEqual(await buildPrompt(unproven, enabled), await buildPrompt(unproven));
+  // The omitted snapshot still belongs to the full history validated for reuse.
+  const first = [user(text('one')), old], prior = snapshot(first, 'reply');
+  const next = [...first, { role: 'assistant', content: [text('reply')] }, user(text('two')), cleared];
+  assert.equal(prefixLength(next, prior), 3);
+  const changed = structuredClone(next); changed[1].content[0].text += ' changed';
+  assert.equal(prefixLength(changed, prior), 0);
+});
+
 test('prefix reuse checks every input and trailing role without caching mutable messages', () => {
   const first = user(text('before'));
   const last = user(text('request'));
@@ -348,8 +381,14 @@ test('host context tail keeps the adjacent user current without reviving older a
   const planNotice = noticeFor('plan-mode', '[plan mode: review plan]');
   const actionNotice = noticeFor('action-cards', '[action card: approve]');
   const runtime = snap('runtime-context', '<system-reminder>runtime</system-reminder>');
-  const tail = [notice, runtime, snap('time-context', '<system-reminder>time</system-reminder>'),
-    snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice];
+  const context = (kind, form, body) => ({ role: 'user', content: [text(body)], source: { kind, form } });
+  const instructions = context('agent-instructions', 'instructions', '<system-reminder>agent instructions</system-reminder>');
+  const invocation = context('skill-invocation', 'instructions', '<skill_content>invoked skill</skill_content>');
+  const catalog = context('skill-catalog', 'catalog', '<available_skills>catalog</available_skills>');
+  const recall = context('session-reference', 'recall', '## Referenced sessions\nrecalled');
+  const pluginRecall = context('plugin-reference', 'recall', '## Referenced plugins\nrecalled');
+  const tail = [notice, instructions, runtime, invocation, catalog, snap('time-context', '<system-reminder>time</system-reminder>'),
+    recall, pluginRecall, snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice];
   const updates = dev({ type: 'tool-addition', toolName: 'lookup' });
   const current = user(image, text('see this'));
   const other = { ...image, attachment: { ...image.attachment, attachmentId: `sha256:${'c'.repeat(64)}` } };
@@ -363,8 +402,10 @@ test('host context tail keeps the adjacent user current without reviving older a
   assert.deepEqual(reads, [image.attachment.attachmentId]);
   const joined = prompt.map(block => block.text ?? '').join('\n');
   const markers = ['[Current user]\n', 'see this', '[Host context]\n[model changed: a to b]',
-    '<system-reminder>runtime</system-reminder>', 'time</system-reminder>', 'tmux</system-reminder>',
-    '[plan mode: review plan]', '[action card: approve]'];
+    '<system-reminder>agent instructions</system-reminder>', '<system-reminder>runtime</system-reminder>',
+    '<skill_content>invoked skill</skill_content>', '<available_skills>catalog</available_skills>',
+    'time</system-reminder>', '## Referenced sessions\nrecalled', '## Referenced plugins\nrecalled',
+    'tmux</system-reminder>', '[plan mode: review plan]', '[action card: approve]'];
   let cursor = -1;
   for (const marker of markers) {
     const index = joined.indexOf(marker, cursor + 1);
@@ -389,18 +430,20 @@ test('host context tail keeps the adjacent user current without reviving older a
   const prior = snapshot([user(text('q'))], 'answer');
   const answered = [user(text('q')), assistant];
   assert.equal(snapshot([...answered, ...tail], 'more'), undefined);
-  for (const pure of [notice, planNotice, actionNotice, runtime]) {
+  for (const pure of tail) {
     assert.equal(snapshot([...answered, pure], 'more'), undefined);
     assert.equal(prefixLength([...answered, pure], prior), 0);
+    assert.equal(prefixLength([...answered, user(text('next')), pure], prior), answered.length);
   }
-  assert.equal(prefixLength([...answered, user(text('next')), runtime], prior), answered.length);
   assert.equal(prefixLength([...answered, user(text('next')), updates], prior), 0);
 
   for (const blocker of [
     user(text('<system-reminder>runtime</system-reminder>')),
     { role: 'user', content: [text('plain notice')], source: { kind: 'agent-message', form: 'notice' } },
     { role: 'user', content: [text('hook notice')], source: { kind: 'webhook', form: 'notice' } },
-    { role: 'user', content: [text('wrong form')], source: { kind: 'plan-mode', form: 'summary' } },
+    ...[['skill-catalog', 'instructions'], ['agent-instructions', 'catalog'], ['skill-invocation', 'recall'], ['session-reference', 'notice'], ['plan-mode', 'summary']]
+      .map(([kind, form]) => ({ ...user(text('wrong pair')), source: { kind, form } })),
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'session-reference', form: 'recall' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'action-cards', form: 'notice' } },
     { role: 'user', content: [text('user snapshot')], source: { kind: 'user', form: 'snapshot' } },
     { role: 'user', content: [text('blank source')], source: { kind: '   ', form: 'snapshot' } },
