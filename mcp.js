@@ -447,7 +447,7 @@ export async function createBridge(ctx, toolContext) {
     return true;
   }
 
-  function attach(acpSessionId, adapterSignal) {
+  function attach(acpSessionId, adapterSignal, holdPromptIdle) {
     const current = lease;
     if (closing || (adapterSignal !== undefined && !(adapterSignal instanceof AbortSignal))) {
       unbind();
@@ -467,6 +467,7 @@ export async function createBridge(ctx, toolContext) {
       return false;
     }
     current.acpSessionId = acpSessionId;
+    if (typeof holdPromptIdle === 'function') current.holdPromptIdle = holdPromptIdle;
     return true;
   }
 
@@ -593,12 +594,18 @@ export async function createBridge(ctx, toolContext) {
       const batch = await agents.withInitiator(agent, async () => {
         const tools = ctx.get?.('tools');
         if (typeof tools?.execute !== 'function' || !active(tools)) return;
-        // Do not pass `log`: MCP calls execute while the assistant response is
-        // still streaming, and ToolBatchInput.log is for committed model calls.
-        return tools.execute({
-          calls: [{ type: 'tool-call', id, name: tool.name, arguments: JSON.stringify(args) }],
-          agent, signal, ...(toolSet === undefined ? {} : { toolSet }), ...(toolStep === undefined ? {} : { toolStep }),
-        });
+        const release = typeof current.holdPromptIdle === 'function'
+          ? current.holdPromptIdle(current.acpSessionId, signal) : undefined;
+        try {
+          // Do not pass `log`: MCP calls execute while the assistant response is
+          // still streaming, and ToolBatchInput.log is for committed model calls.
+          return await tools.execute({
+            calls: [{ type: 'tool-call', id, name: tool.name, arguments: JSON.stringify(args) }],
+            agent, signal, ...(toolSet === undefined ? {} : { toolSet }), ...(toolStep === undefined ? {} : { toolStep }),
+          });
+        } finally {
+          if (typeof release === 'function') release();
+        }
       });
       if (!active()) return { result: failure('The host request ended.') };
       const result = await modelContent(batch?.results?.find(item => item.callId === id)?.result, ctx, signal);

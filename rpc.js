@@ -172,6 +172,8 @@ export function spawnAgy(_ctx, {
   }
 
   function arm(entry) {
+    // A host execution pauses this prompt's idle clock; updates must not restart it.
+    if (entry.holds) return;
     if (entry.timer) {
       entry.timer.refresh();
       return;
@@ -181,6 +183,25 @@ export function spawnAgy(_ctx, {
       if (entry === prompt) interruptPrompt(entry, error);
       else stop(error);
     }, entry.timeoutMs).unref();
+  }
+
+  function holdPromptIdle(sessionId, signal) {
+    const active = prompt;
+    if (!active || active.sessionId !== sessionId || !(signal instanceof AbortSignal) || signal.aborted) return () => {};
+    active.holds = (active.holds || 0) + 1;
+    clearTimeout(active.timer);
+    active.timer = undefined;
+    let done = false;
+    let listener;
+    const release = () => {
+      if (done) return;
+      done = true;
+      listener?.[Symbol.dispose]();
+      active.holds -= 1;
+      if (!active.holds && prompt === active && pending.has(active.id)) arm(active);
+    };
+    listener = addAbortListener(signal, release);
+    return release;
   }
 
   async function request(method, params = {}, { signal, timeoutMs = 30000, onUpdate } = {}) {
@@ -351,6 +372,7 @@ export function spawnAgy(_ctx, {
   return {
     request,
     notify,
+    holdPromptIdle,
     close() {
       stop(failure('CLOSED'));
       return closedDone;

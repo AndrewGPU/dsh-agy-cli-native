@@ -32,6 +32,7 @@ const ERRORS = Object.freeze({
   LIMIT: 'Antigravity CLI request exceeded a transport limit.',
   AGY_INVALID_REQUEST: 'Invalid Antigravity CLI model request.',
   AGY_MODEL_NOT_FOUND: 'This model is not advertised by the Antigravity CLI. Refresh models and select an available model.',
+  AGY_EMPTY_CATALOG: 'Antigravity CLI did not advertise any models.',
   AGY_MODEL_UNAVAILABLE: 'This model is not selectable in the current Antigravity CLI session.',
   AGY_EFFORT_UNAVAILABLE: 'This reasoning effort is not selectable in the current Antigravity CLI session.',
   AGY_CONFIG_REJECTED: 'Antigravity CLI did not confirm the requested option.',
@@ -42,6 +43,7 @@ const ERRORS = Object.freeze({
   AGY_SESSION_BUSY: 'Another Antigravity CLI request is active for this session.',
   AGY_POOL_BUSY: 'All Antigravity CLI process slots are in use.',
   AGY_OUTPUT_LIMIT: 'Antigravity CLI response exceeded the streaming output limit.',
+  AGY_EMPTY_RESPONSE: 'Antigravity CLI ended the turn without a visible reply.',
   AGY_TURN_LIMIT: 'Antigravity CLI reached its turn request limit.',
   AGY_CLEANUP: 'Antigravity CLI temporary session could not be cleaned up.',
   AGY_FAILED: 'Antigravity CLI request failed.',
@@ -116,7 +118,7 @@ function finishReason(stop) {
   switch (stop) {
     case 'end_turn': case 'refusal': return { kind: 'stop' };
     case 'max_tokens': return { kind: 'max-tokens' };
-    case 'cancelled': throw failure('ABORTED');
+    case 'cancelled': case 'canceled': throw failure('ABORTED');
     case 'max_turn_requests': throw failure('AGY_TURN_LIMIT');
     default: throw failure('PROTOCOL');
   }
@@ -340,7 +342,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     if (!entry.bridge) return;
     if (!request || toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
     if (sessionId !== undefined) {
-      if (!entry.bound || entry.bridge.attach(sessionId, signal) !== true) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+      if (!entry.bound || entry.bridge.attach(sessionId, signal, entry.rpc.holdPromptIdle) !== true) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
       return;
     }
     entry.bound = true;
@@ -398,6 +400,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       loading = record;
       record.promise = discover(backend, record).then(catalog => {
         checkBackend(backend, record.controller.signal);
+        // An empty discovery is not published and is not retried. A previous
+        // catalog, including its original expiry, stays in place.
+        if (!Array.isArray(catalog?.models) || catalog.models.length === 0) throw failure('AGY_EMPTY_CATALOG');
         if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0) {
           cache = { catalog, loadedAt: Date.now() };
         }
@@ -676,6 +681,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const usage = parseUsage(response?.usage);
       if (usage) yield { type: 'usage', usage };
       ensureRunning(scoped);
+      // Preserve closed blocks and confirmed usage, but never commit an empty turn.
+      if (response?.stopReason === 'end_turn' && !visible.some(text => text.trim())) throw failure('AGY_EMPTY_RESPONSE');
       // MCP HTTP has no ACP turn identifier: never carry a bridge across prompts.
       // A settled tool turn may retain only its ACP session and verified digest.
       if (key !== undefined && response.stopReason === 'end_turn' && !entry.rpc.closed &&

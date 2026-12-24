@@ -310,31 +310,78 @@ test('next-step input during thinking or output preserves later deltas, usage, a
 test('deducts cache from input only when the reported total confirms folded accounting', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     const cases = { folded: 11891, absent: undefined, inconsistent: 12 };
+    chunk('message', 'usage');
     respond({ stopReason: 'end_turn', usage: { inputTokens: 11865, outputTokens: 26, cachedReadTokens: 9562,
       thoughtTokens: 24, totalTokens: cases[params.prompt[0].text] } });
   }`, async ({ stream }) => {
     for (const [variant, inputTokens, totalTokens] of [['folded', 2303, 11891], ['absent', 11865, 21453]]) {
-      const usage = (await collect(stream(variant))).find(event => event.type === 'usage')?.usage;
-      assert.deepEqual(usage, { inputTokens, outputTokens: 26, totalTokens, cacheReadTokens: 9562, reasoningTokens: 24 });
+      const events = await collect(stream(variant));
+      assert.equal(events.find(event => event.type === 'text-delta')?.text, 'usage');
+      assert.deepEqual(events.find(event => event.type === 'usage')?.usage,
+        { inputTokens, outputTokens: 26, totalTokens, cacheReadTokens: 9562, reasoningTokens: 24 });
     }
-    assert.deepEqual(await collect(stream('inconsistent')), [{ type: 'finish', reason: { kind: 'stop' } }]);
+    const inconsistent = await collect(stream('inconsistent'));
+    assert.equal(inconsistent.find(event => event.type === 'text-delta')?.text, 'usage');
+    assert.deepEqual(inconsistent.filter(event => event.type === 'usage' || event.type === 'finish'),
+      [{ type: 'finish', reason: { kind: 'stop' } }]);
   });
 });
 
 test('normalizes peer cancellation and rejects unadvertised native tools', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
-    if (params.prompt[0].text === 'cancel') respond({ stopReason: 'cancelled' });
+    const text = params.prompt[0].text;
+    if (text === 'cancel') respond({ stopReason: 'cancelled' });
+    else if (text === 'canceled') respond({ stopReason: 'canceled' });
     else {
       update('tool_call', { toolCallId: 'builtin', title: 'Fake native tool' });
       respond({ stopReason: 'end_turn' });
     }
   }`, async ({ stream }) => {
     await assert.rejects(collect(stream('cancel')), { code: 'ABORTED', name: 'AbortError' });
+    await assert.rejects(collect(stream('canceled')), { code: 'ABORTED', name: 'AbortError' });
     await assert.rejects(collect(stream('tool')), { code: 'AGY_NATIVE_TOOL_DENIED' });
     await assert.rejects(collect(stream('tool', {
       tools: [{ name: 'fake', description: 'Not a live DSH tool', parameters: { type: 'object' } }],
     })), { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
   });
+});
+
+test('rejects blank and thought-only end turns after usage without finishing or resending', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/prompt') {
+    const text = params.prompt.at(-1).text;
+    if (text === 'blank') {
+      chunk('message', ' \\n\\t');
+      respond({ stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } });
+    } else if (text === 'think') {
+      chunk('thought', 'only-thought');
+      respond({ stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } });
+    } else if (text === 'refuse') respond({ stopReason: 'refusal' });
+    else if (text === 'limit') respond({ stopReason: 'max_tokens' });
+    else { chunk('message', '  ' + text + '  '); respond({ stopReason: 'end_turn' }); }
+  }`, async ({ stream, transcript }) => {
+    const empty = { code: 'AGY_EMPTY_RESPONSE', message: 'Antigravity CLI ended the turn without a visible reply.' };
+    for (const [text, blockType] of [['blank', 'text'], ['think', 'reasoning']]) {
+      const events = [];
+      await assert.rejects((async () => {
+        for await (const event of stream(text)) events.push(event);
+      })(), empty);
+      const block = events.find(event => event.type === 'block-end');
+      assert.equal(block?.block.type, blockType);
+      if (blockType === 'text') {
+        assert.equal(block.block.text.trim(), '');
+        assert.ok(block.block.text.length > 0);
+      }
+      assert.deepEqual(events.find(event => event.type === 'usage')?.usage,
+        { inputTokens: 1, outputTokens: 1, totalTokens: 2 });
+      assert.equal(events.some(event => event.type === 'finish'), false);
+    }
+    assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, 2);
+    assert.deepEqual((await collect(stream('refuse'))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    assert.deepEqual((await collect(stream('limit'))).at(-1), { type: 'finish', reason: { kind: 'max-tokens' } });
+    const kept = await collect(stream('kept'));
+    assert.equal(kept.find(event => event.type === 'text-delta').text, '  kept  ');
+    assert.deepEqual(kept.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  }, {}, { trace: true });
 });
 
 test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly once', fakeCliTest, async () => {
@@ -352,6 +399,7 @@ test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly 
       get: (name, owner) => name === tool.name && owner === agent ? tool : undefined,
       async execute(input) {
         batches.push(input);
+        await new Promise(resolve => setTimeout(resolve, 900));
         return { results: [{ callId: input.calls[0].id, result: { isError: false, content: [{ type: 'text', text: 'local result' }] } }] };
       },
     },
@@ -436,7 +484,7 @@ test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly 
     assert.equal(batches.length, 1);
     assert.equal(batches[0].toolStep, toolStep);
     assert.equal(batches[0].calls[0].arguments, '{"n":1}');
-  }, ctx);
+  }, ctx, { idleTimeoutMs: 400 });
 });
 
 test('model can correct a host tool error and use another authorized tool in the same turn', fakeCliTest, async () => {
@@ -690,6 +738,29 @@ test('catalog cancellation does not cancel a shared discovery or mutate cached m
   });
 });
 
+test('empty catalog fails without retry, then recovers without replacing a cached catalog', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/new') {
+    const { readFileSync } = await import('node:fs');
+    const trace = readFileSync(new URL('./trace.ndjson', import.meta.url), 'utf8').trimEnd();
+    const opens = trace.split(String.fromCharCode(10)).filter(line => JSON.parse(line).method === 'session/new').length;
+    if (opens === 1 || opens === 3) {
+      respond({ sessionId, configOptions: [] });
+      continue;
+    }
+  }`, async ({ adapter, transcript }) => {
+    const empty = { code: 'AGY_EMPTY_CATALOG', message: 'Antigravity CLI did not advertise any models.' };
+    const probes = async () => (await transcript()).filter(row => row.method === 'session/new').length;
+    await assert.rejects(adapter.listModels(), empty);
+    assert.equal(await probes(), 1);
+    const models = await adapter.listModels();
+    assert.deepEqual(models.map(row => row.id), ['fake-fast', 'fake-pro']);
+    assert.equal(await probes(), 2);
+    await assert.rejects(adapter.refreshCatalog(), empty);
+    assert.deepEqual(await adapter.listModels(), models);
+    assert.equal(await probes(), 3);
+  }, {}, { trace: true });
+});
+
 test('limits active processes to eight by default and at most, or to a lower configured cap', fakeCliTest, async () => {
   for (const [config, limit] of [[{}, 8], [{ maxProcesses: 9 }, 8], [{ maxProcesses: 1 }, 1]]) {
     await withPeer(`if (method === 'session/prompt') {
@@ -912,11 +983,13 @@ test('conversation model and effort changes cannot overwrite or publish a catalo
     continue;
   }
   if (method === 'session/set_model') { respond({}); continue; }
-  if (method === 'session/prompt') respond({ stopReason: 'end_turn' });`, async ({ adapter, stream }) => {
+  if (method === 'session/prompt') { chunk('message', 'selected'); respond({ stopReason: 'end_turn' }); }`, async ({ adapter, stream }) => {
     const { models: initial, agentInfo } = await adapter.refreshCatalogStatus();
     assert.equal(agentInfo, undefined);
     assert.deepEqual(initial[0].reasoning.efforts.map(e => e.id), ['low']);
-    assert.deepEqual(await collect(stream('t', { model: 'm2' })), [{ type: 'finish', reason: { kind: 'stop' } }]);
+    const selected = await collect(stream('t', { model: 'm2' }));
+    assert.equal(selected.find(event => event.type === 'text-delta')?.text, 'selected');
+    assert.deepEqual(selected.filter(event => event.type === 'finish'), [{ type: 'finish', reason: { kind: 'stop' } }]);
     await assert.rejects(collect(stream('t', { model: 'm2', reasoningEffort: 'low' })),
       { code: 'AGY_EFFORT_UNAVAILABLE' });
     assert.equal((await adapter.resolveModel(provider, 'm2')).reasoning, undefined);

@@ -262,3 +262,44 @@ test('prompt idle timer refreshes on session/update deltas and still times out o
   await assert.rejects(rpc.request('session/prompt', { sessionId: 'stall-after-deltas' }, { timeoutMs: 120 }), { code: 'TIMEOUT' });
   assert.equal(rpc.closed, true);
 });
+
+test('holdPromptIdle pauses only the current prompt and ignores a stale release', posix, async (t) => {
+  const { rpc } = await start(t);
+  await rpc.request('test/barrier');
+  const sessionId = 'fake-stall';
+  const oldSignal = new AbortController();
+  const finished = rpc.request('session/prompt', { sessionId });
+  const releaseOld = rpc.holdPromptIdle(sessionId, oldSignal.signal);
+  assert.deepEqual(await rpc.request('test/release', { sessionId }), { released: true });
+  assert.deepEqual(await finished, { late: true });
+  const updates = [];
+  const first = new AbortController();
+  const second = new AbortController();
+  const pending = rpc.request('session/prompt', { sessionId }, {
+    timeoutMs: 1, onUpdate: (params) => updates.push(params),
+  });
+  const timedOut = assert.rejects(pending, { code: 'TIMEOUT' });
+  const releaseFirst = rpc.holdPromptIdle(sessionId, first.signal);
+  const releaseSecond = rpc.holdPromptIdle(sessionId, second.signal);
+  rpc.holdPromptIdle('other', first.signal)();
+  const already = new AbortController();
+  already.abort();
+  rpc.holdPromptIdle(sessionId, already.signal)();
+  oldSignal.abort();
+  releaseOld();
+  assert.equal(getEventListeners(first.signal, 'abort').length, 1);
+  assert.deepEqual((await rpc.request('test/barrier')).held, [sessionId]);
+  assert.deepEqual(await rpc.request('test/fragment', { sessionId }), { fragment: true });
+  assert.deepEqual(updates, [update(sessionId, '你好'), update(sessionId, '第二条')]);
+  releaseFirst();
+  releaseFirst();
+  assert.deepEqual(await rpc.request('test/fragment', { sessionId }), { fragment: true });
+  assert.equal(rpc.closed, false);
+  second.abort();
+  await timedOut;
+  releaseSecond();
+  assert.equal(rpc.closed, true);
+  assert.deepEqual(getEventListeners(first.signal, 'abort'), []);
+  assert.deepEqual(getEventListeners(second.signal, 'abort'), []);
+  assert.deepEqual(getEventListeners(oldSignal.signal, 'abort'), []);
+});
