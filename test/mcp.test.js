@@ -294,7 +294,12 @@ test('MCP preserves the legacy scoped gate, never falling back from an invalid T
 test('MCP projects authoritative image results within the host budget and signal', deadline, async t => {
   const f = await fixture(t);
   await f.assemble();
-  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  assert.equal(f.bridge.bind(f.options), true);
+  let activeHolds = 0;
+  assert.equal(f.bridge.attach('acp-a', undefined, () => {
+    activeHolds++;
+    return () => { activeHolds--; };
+  }), true);
   const ref = { attachmentId: 'fixture' };
   let reads = 0;
   let isError = false;
@@ -323,6 +328,7 @@ test('MCP projects authoritative image results within the host budget and signal
   f.authorize();
   assert.deepEqual((await f.call()).content[0], { type: 'image', data: 'AA==', mimeType: 'image/png' });
   assert.equal(reads, 1, 'offloaded bytes are not read');
+  assert.equal(activeHolds, 0, 'normal image projection releases the hold');
   overBudget = true;
   f.authorize();
   assert.equal((await f.call()).content[0].type, 'text');
@@ -336,9 +342,11 @@ test('MCP projects authoritative image results within the host budget and signal
   f.authorize();
   const reply = f.call();
   await started.promise;
+  assert.equal(activeHolds, 1, 'image reading starts under the execution hold');
   f.bridge.unbind();
   assert.equal((await reply).isError, true);
   assert.equal(reads, 3);
+  assert.equal(activeHolds, 0, 'revocation releases the hold');
 });
 
 test('MCP aborts in-flight work when its call, authorization, or transport ends', deadline, async t => {
@@ -654,4 +662,43 @@ test('MCP appends only matched-result repeat notices, once, preserving errors an
   contexts = [notice('x'.repeat(8 * 1024 * 1024))];
   f.authorize();
   assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'tool output' }] });
+});
+
+test('MCP forwards only terminal update_goal successes alongside unrelated repeat notices', deadline, async t => {
+  const f = await fixture(t);
+  const goal = schema('update_goal');
+  f.visible.set(goal.name, goal);
+  f.toolStep.declarations.push(goal);
+  f.options.tools.push(goal);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const remark = { role: 'user', source: { kind: 'repeat-tool-reminder', form: 'notice' },
+    content: [{ type: 'text', text: 'repeat notice' }] };
+  const notice = action => ({ role: 'user', source: { kind: 'tool-goal', form: 'notice', summary: action },
+    content: [{ type: 'text', text: `<goal_${action}>\nReport the outcome.\n</goal_${action}>` }] });
+  const call = async (name, action, additionalContexts, isError = false) => {
+    const args = { goal_id: 'goal-1', revision: 1, action };
+    f.tools.execute = async ({ calls }) => ({
+      results: [{ callId: calls[0].id, result: { isError,
+        content: [{ type: 'text', text: isError ? 'goal failed' : 'goal output' }], additionalContexts } }],
+      additionalContexts, concluded: false,
+    });
+    const update = f.makeCall({ name: `mcp_${f.bridge.server.name}_${name}`, args, rawInput: args });
+    assert.equal(f.observe(update), true);
+    assert.deepEqual(f.permission(update), { outcome: { outcome: 'selected', optionId: 'yes' } });
+    const reply = await f.call(name, undefined, args);
+    assert.equal(reply.isError, isError ? true : undefined);
+    return reply.content.map(part => part.text);
+  };
+  const complete = notice('complete');
+  assert.deepEqual(await call('update_goal', 'complete', [remark, complete,
+    { role: 'user', source: { kind: 'runtime-context', form: 'notice' },
+      content: [{ type: 'text', text: 'unrelated notice' }] }]),
+    ['goal output', 'repeat notice', complete.content[0].text]);
+  const blocked = notice('blocked');
+  assert.deepEqual(await call('update_goal', 'blocked', [blocked]), ['goal output', blocked.content[0].text]);
+  assert.deepEqual(await call('update_goal', 'blocked', [complete]), ['goal output']);
+  assert.deepEqual(await call('update_goal', 'complete', [complete, complete]), ['goal output']);
+  assert.deepEqual(await call('allowed', 'complete', [complete]), ['goal output']);
+  assert.deepEqual(await call('update_goal', 'complete', [complete], true), ['goal failed']);
 });

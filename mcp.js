@@ -275,14 +275,19 @@ function error(code, message) { return { error: { code, message } }; }
 function failure(text = 'The host tool failed or was denied.') {
   return { isError: true, content: [{ type: 'text', text }] };
 }
-function repeatNoticeText(message) {
+function noticeText(message, goalTag) {
   if (!record(message) || message.role !== 'user' || !record(message.source) ||
-      message.source.kind !== 'repeat-tool-reminder' || message.source.form !== 'notice' ||
-      !Array.isArray(message.content) || message.content.length !== 1) return;
+      message.source.form !== 'notice' || !Array.isArray(message.content) ||
+      message.content.length !== 1) return;
+  const { kind } = message.source;
+  if (kind !== 'repeat-tool-reminder' && kind !== 'tool-goal') return;
   const [part] = message.content;
-  return part?.type === 'text' && typeof part.text === 'string' && part.text ? part.text : undefined;
+  if (part?.type !== 'text' || !string(part.text)) return;
+  if (kind === 'tool-goal' && (!goalTag || !part.text.startsWith(`<${goalTag}>`) ||
+      !part.text.endsWith(`</${goalTag}>`))) return;
+  return part.text;
 }
-async function modelContent(result, ctx, signal) {
+async function modelContent(result, ctx, signal, goalTag) {
   // This is the authoritative ToolExecutionResult, not ToolResultMessage
   // (the latter has an optional error flag in history).
   if (typeof result?.isError !== 'boolean' || !Array.isArray(result.content)) return failure();
@@ -332,11 +337,15 @@ async function modelContent(result, ctx, signal) {
     remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
     content.push(item);
   }
-  // ToolBatch flattens every result's contexts; only the matched result's own
-  // official repeat notices follow its output, and they are optional.
-  for (const notice of Array.isArray(result.additionalContexts) ? result.additionalContexts : []) {
+  // ToolBatch flattens every result's contexts; only authorized notices on the
+  // matched result follow its output. A goal notice is unique and success-only.
+  const notices = Array.isArray(result.additionalContexts) ? result.additionalContexts : [];
+  const goals = goalTag && !failed ? notices.filter(notice => record(notice?.source) &&
+    notice.source.kind === 'tool-goal' && notice.source.form === 'notice') : [];
+  const goal = goals.length === 1 ? goals[0] : undefined;
+  for (const notice of notices) {
     signal.throwIfAborted();
-    const text = repeatNoticeText(notice);
+    const text = noticeText(notice, notice === goal ? goalTag : undefined);
     if (!text || text.length > remaining) continue;
     const item = { type: 'text', text };
     const size = Buffer.byteLength(JSON.stringify(item)) + 1;
@@ -620,28 +629,30 @@ export async function createBridge(ctx, toolContext) {
     const active = registry => !signal.aborted && !pending.finished && live(current) &&
       available(current, tool.name, registry);
     const id = randomUUID();
+    let release;
     try {
       const batch = await agents.withInitiator(agent, async () => {
         const tools = ctx.get?.('tools');
         if (typeof tools?.execute !== 'function' || !active(tools)) return;
-        const release = typeof current.holdPromptIdle === 'function'
+        release = typeof current.holdPromptIdle === 'function'
           ? current.holdPromptIdle(current.acpSessionId, signal) : undefined;
-        try {
-          // Do not pass `log`: MCP calls execute while the assistant response is
-          // still streaming, and ToolBatchInput.log is for committed model calls.
-          executed = true;
-          return await tools.execute({
-            calls: [{ type: 'tool-call', id, name: tool.name, arguments: JSON.stringify(args) }],
-            agent, signal, ...(toolSet === undefined ? {} : { toolSet }), ...(toolStep === undefined ? {} : { toolStep }),
-          });
-        } finally {
-          if (typeof release === 'function') release();
-        }
+        // Do not pass `log`: MCP calls execute while the assistant response is
+        // still streaming, and ToolBatchInput.log is for committed model calls.
+        executed = true;
+        return await tools.execute({
+          calls: [{ type: 'tool-call', id, name: tool.name, arguments: JSON.stringify(args) }],
+          agent, signal, ...(toolSet === undefined ? {} : { toolSet }), ...(toolStep === undefined ? {} : { toolStep }),
+        });
       });
       if (!active()) return { result: failure('The host request ended.') };
-      const result = await modelContent(batch?.results?.find(item => item.callId === id)?.result, ctx, signal);
+      const goalTag = tool.name !== 'update_goal' ? undefined :
+        args.action === 'complete' ? 'goal_complete' :
+        args.action === 'blocked' ? 'goal_blocked' : undefined;
+      const result = await modelContent(batch?.results?.find(item => item.callId === id)?.result,
+        ctx, signal, goalTag);
       return { result: active() ? result : failure('The host request ended.') };
     } finally {
+      if (typeof release === 'function') release();
       pending.inflight = undefined;
     }
   }
