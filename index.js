@@ -73,7 +73,7 @@ export function apply(ctx, config = {}) {
           const stated = key => acpDeclared?.[key] === true ? '已声明' : '未声明';
           const confirmedEfforts = models.filter(model =>
             Array.isArray(model?.reasoning?.efforts) && model.reasoning.efforts.length > 0).length;
-          lines.push(`ACP 握手声明：图片输入${stated('image')}，HTTP MCP ${stated('httpMcp')}，会话续接${stated('resume')}；已确认推理档位模型 ${confirmedEfforts} 个。能力声明不等于已连接或已授权。`);
+          lines.push(`ACP 握手声明：图片输入${stated('image')}，HTTP MCP ${stated('httpMcp')}，会话续接${stated('resume')}，会话加载${stated('load')}；已确认推理档位模型 ${confirmedEfforts} 个。能力声明不等于已连接或已授权。`);
           return { kind: 'success', text: lines.join('\n') };
         },
       };

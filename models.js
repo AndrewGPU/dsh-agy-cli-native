@@ -141,7 +141,9 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   const capabilities = Object.fromEntries(['image', 'audio', 'embeddedContext']
     .filter(key => typeof prompt?.[key] === 'boolean').map(key => [key, prompt[key]]));
   const resumeDeclared = isDeclaredResume(init.agentCapabilities?.sessionCapabilities?.resume);
-  const acpDeclared = { image: capabilities.image === true, httpMcp: httpMcpDeclared, resume: resumeDeclared };
+  const loadDeclared = init.agentCapabilities?.loadSession === true;
+  const attachMethod = resumeDeclared ? 'session/resume' : loadDeclared ? 'session/load' : undefined;
+  const acpDeclared = { image: capabilities.image === true, httpMcp: httpMcpDeclared, resume: resumeDeclared, load: loadDeclared };
   let session = await rpc.request('session/new', sessionParams(cwd, mcpServers), { signal });
   signal?.throwIfAborted();
   if (!text(session?.sessionId)) {
@@ -262,7 +264,8 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     }
   }
 
-  const canResume = mcpServers.length > 0 && httpMcpDeclared && resumeDeclared;
+  // One attachment method is chosen at handshake time and never retried with the other.
+  const canResume = mcpServers.length > 0 && httpMcpDeclared && attachMethod !== undefined;
 
   async function resume(mcpServers, signal) {
     signal?.throwIfAborted();
@@ -279,7 +282,9 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     if (!modelOk(session) || !effortOk(session)) {
       throw error('AGY_CONFIG_REJECTED', 'The current ACP model or reasoning effort is not confirmed.');
     }
-    const reply = await rpc.request('session/resume', { sessionId, ...sessionParams(cwd, mcpServers) }, { signal });
+    // session/load replays history before its reply. With no onUpdate, replay is
+    // ignored and the awaiting prompt only starts after confirmation.
+    const reply = await rpc.request(attachMethod, { sessionId, ...sessionParams(cwd, mcpServers) }, { signal });
     signal?.throwIfAborted();
     if (!reply || typeof reply !== 'object' || Array.isArray(reply) ||
         (Object.hasOwn(reply, 'sessionId') && reply.sessionId !== sessionId) ||

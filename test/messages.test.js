@@ -340,12 +340,16 @@ test('host context tail keeps the adjacent user current without reviving older a
     role: 'user', content: [text(body)],
     source: { kind, form: 'snapshot', sections: [{ name: kind, text: 'section-secret' }] },
   });
-  const notice = {
-    role: 'user', content: [text('[model changed: a to b]')],
-    source: { kind: 'model-selection', form: 'notice', summary: 'a → b' },
-  };
-  const tail = [notice, snap('runtime-context', '<system-reminder>runtime</system-reminder>'),
-    snap('time-context', '<system-reminder>time</system-reminder>'), snap('tmux', '<system-reminder>tmux</system-reminder>')];
+  const noticeFor = (kind, body) => ({
+    role: 'user', content: [text(body)],
+    source: { kind, form: 'notice', summary: 'synthetic summary' },
+  });
+  const notice = noticeFor('model-selection', '[model changed: a to b]');
+  const planNotice = noticeFor('plan-mode', '[plan mode: review plan]');
+  const actionNotice = noticeFor('action-cards', '[action card: approve]');
+  const runtime = snap('runtime-context', '<system-reminder>runtime</system-reminder>');
+  const tail = [notice, runtime, snap('time-context', '<system-reminder>time</system-reminder>'),
+    snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice];
   const updates = dev({ type: 'tool-addition', toolName: 'lookup' });
   const current = user(image, text('see this'));
   const other = { ...image, attachment: { ...image.attachment, attachmentId: `sha256:${'c'.repeat(64)}` } };
@@ -359,13 +363,15 @@ test('host context tail keeps the adjacent user current without reviving older a
   assert.deepEqual(reads, [image.attachment.attachmentId]);
   const joined = prompt.map(block => block.text ?? '').join('\n');
   const markers = ['[Current user]\n', 'see this', '[Host context]\n[model changed: a to b]',
-    '<system-reminder>runtime</system-reminder>', 'time</system-reminder>', 'tmux</system-reminder>'];
+    '<system-reminder>runtime</system-reminder>', 'time</system-reminder>', 'tmux</system-reminder>',
+    '[plan mode: review plan]', '[action card: approve]'];
   let cursor = -1;
   for (const marker of markers) {
     const index = joined.indexOf(marker, cursor + 1);
     assert.ok(index > cursor, marker);
     cursor = index;
   }
+  assert.equal(joined.split('[Host context]').length - 1, tail.length);
   assert.equal(joined.includes('[Past user]'), false);
   assert.equal(joined.includes('section-secret'), false);
 
@@ -382,14 +388,20 @@ test('host context tail keeps the adjacent user current without reviving older a
   assert.equal(snapshot(tail, 'answer'), undefined);
   const prior = snapshot([user(text('q'))], 'answer');
   const answered = [user(text('q')), assistant];
-  assert.equal(prefixLength([...answered, tail[1]], prior), 0);
   assert.equal(snapshot([...answered, ...tail], 'more'), undefined);
-  assert.equal(prefixLength([...answered, user(text('next')), tail[1]], prior), answered.length);
+  for (const pure of [notice, planNotice, actionNotice, runtime]) {
+    assert.equal(snapshot([...answered, pure], 'more'), undefined);
+    assert.equal(prefixLength([...answered, pure], prior), 0);
+  }
+  assert.equal(prefixLength([...answered, user(text('next')), runtime], prior), answered.length);
   assert.equal(prefixLength([...answered, user(text('next')), updates], prior), 0);
 
   for (const blocker of [
     user(text('<system-reminder>runtime</system-reminder>')),
     { role: 'user', content: [text('plain notice')], source: { kind: 'agent-message', form: 'notice' } },
+    { role: 'user', content: [text('hook notice')], source: { kind: 'webhook', form: 'notice' } },
+    { role: 'user', content: [text('wrong form')], source: { kind: 'plan-mode', form: 'summary' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'action-cards', form: 'notice' } },
     { role: 'user', content: [text('user snapshot')], source: { kind: 'user', form: 'snapshot' } },
     { role: 'user', content: [text('blank source')], source: { kind: '   ', form: 'snapshot' } },
     { role: 'user', content: [text('')], source: { kind: 'runtime-context', form: 'snapshot' } },

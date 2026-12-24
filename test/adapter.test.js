@@ -124,7 +124,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     row.argCount = args.length;
     row.flags = args.filter(arg => ['acp', '--stdio', '--disable-telemetry', '--sandbox'].includes(arg));
     row.privacyArgs = args.slice(4);
-  } else if (method === 'session/new' || method === 'session/resume') {
+  } else if (method === 'session/new' || method === 'session/resume' || method === 'session/load') {
     const enabledTools = params?._meta?.antigravity?.enabledTools;
     row.mcpCount = Array.isArray(params?.mcpServers) ? params.mcpServers.length : undefined;
     row.toolCount = Array.isArray(enabledTools) ? enabledTools.length : undefined;
@@ -653,7 +653,7 @@ test('validates requested effort using the selected model’s returned options',
 test('probes each advertised model in one unprompted session and keeps successful rows after a failure', fakeCliTest, async () => {
   await withPeer(`
     if (method === 'initialize') {
-      respond({ protocolVersion: 1, agentCapabilities: {},
+      respond({ protocolVersion: 1, agentCapabilities: { loadSession: true },
         agentInfo: { name: 'fake-peer', version: '1.2.3+' + process.pid,
           title: 'Fake ACP Peer', token: 'fixture-sensitive-field' } });
       continue;
@@ -720,7 +720,7 @@ test('probes each advertised model in one unprompted session and keeps successfu
     assert.deepEqual(await adapter.resolveModel(provider, 'fake-pro'), models.at(-1));
     assert.deepEqual(await transcript(), first);
     const { models: refreshed, agentInfo, acpDeclared } = await adapter.refreshCatalogStatus();
-    assert.deepEqual(acpDeclared, { image: false, httpMcp: false, resume: false });
+    assert.deepEqual(acpDeclared, { image: false, httpMcp: false, resume: false, load: true });
     const rows = await transcript();
     const sessions = rows.filter(row => row.method === 'session/new');
     assert.equal(sessions.length, 2);
@@ -751,7 +751,7 @@ test('keeps a legacy ACP catalog without effort metadata and still selects its m
   `, async ({ adapter, stream }) => {
     const { models, agentInfo, acpDeclared } = await adapter.refreshCatalogStatus();
     assert.equal(agentInfo, undefined);
-    assert.deepEqual(acpDeclared, { image: false, httpMcp: false, resume: false });
+    assert.deepEqual(acpDeclared, { image: false, httpMcp: false, resume: false, load: false });
     assert.deepEqual(models.map(row => [row.id, row.reasoning, row.context.contextWindow]), [
       ['fake-fast', undefined, 131072], ['gemini-2.5 flash', undefined, 500000],
       ['claude-sonnet/4', undefined, 200000], ['fake-pro', undefined, 131072],
@@ -806,6 +806,49 @@ test('catalog cancellation does not cancel a shared discovery or mutate cached m
     assert.equal((await adapter.listModels())[1].name, 'Fake Pro');
     assert.equal((await adapter.resolveModel(provider, 'fake-fast')).reasoning.efforts[0].id, 'low');
   });
+});
+
+const catalogSpawnHandler = failAt => `if (method === 'initialize') {
+  const { readFileSync } = await import('node:fs');
+  const trace = readFileSync(new URL('./trace.ndjson', import.meta.url), 'utf8').trimEnd();
+  const spawns = trace.split(String.fromCharCode(10)).filter(line => JSON.parse(line).method === 'spawn').length;
+  if (${JSON.stringify(failAt)}.includes(spawns)) process.exit(1);
+}`;
+const catalogSpawns = async transcript => (await transcript()).filter(row => row.method === 'spawn').length;
+
+test('catalog probe failures coalesce automatic calls while manual refresh and cached catalog recover', fakeCliTest, async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await withPeer(catalogSpawnHandler([1, 3]), async ({ adapter, transcript }) => {
+    const failed = { code: 'TRANSPORT', message: 'Antigravity CLI connection was lost.' };
+    const spawns = () => catalogSpawns(transcript);
+    await assert.rejects(adapter.listModels(), failed);
+    await assert.rejects(adapter.resolveModel(provider, 'fake-pro'), failed);
+    await assert.rejects(adapter.prepareCall(provider, 'fake-fast'), failed);
+    await assert.rejects(adapter.listModels(), failed);
+    assert.equal(await spawns(), 1);
+    now += 3000;
+    const models = await adapter.listModels();
+    assert.deepEqual(models.map(row => row.id), ['fake-fast', 'fake-pro']);
+    assert.equal(await spawns(), 2);
+    await assert.rejects(adapter.refreshCatalog(), failed);
+    assert.equal(await spawns(), 3);
+    assert.deepEqual(await adapter.listModels(), models);
+    assert.equal(await spawns(), 3);
+    assert.deepEqual(await adapter.refreshCatalog(), models);
+    assert.equal(await spawns(), 4);
+  }, {}, { trace: 'spawn' });
+});
+
+test('zero catalog TTL clears and disables failed-probe coalescing', fakeCliTest, async () => {
+  await withPeer(catalogSpawnHandler([1]), async ({ adapter, transcript }) => {
+    const failed = { code: 'TRANSPORT', message: 'Antigravity CLI connection was lost.' };
+    await assert.rejects(adapter.listModels(), failed);
+    assert.equal(await catalogSpawns(transcript), 1);
+    const models = await adapter.listModels();
+    assert.deepEqual(models.map(row => row.id), ['fake-fast', 'fake-pro']);
+    assert.equal(await catalogSpawns(transcript), 2);
+  }, {}, { trace: 'spawn', catalogTtlMs: 0 });
 });
 
 test('empty catalog fails without retry, then recovers without replacing a cached catalog', fakeCliTest, async () => {
@@ -1141,7 +1184,7 @@ function resumeToolHost() {
 }
 
 for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift',
-  'effort-switch', 'effort-restore', 'schema-change', 'history-change']) {
+  'effort-switch', 'effort-restore', 'schema-change', 'history-change', 'load-only', 'load-unconfirmed']) {
   test({ confirmed: 'MCP resume rotates bridge with equivalent tools and sends only incremental history after tool updates',
     'schema-change': 'MCP reopens when the caller edits a nested tool schema in place',
     'history-change': 'MCP reopens when a nested tool history addition changes in place',
@@ -1151,18 +1194,22 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
     'no-effort-bad': 'MCP resume rejects missing-id thought category and cold-rebuilds',
     'no-effort-drift': 'MCP resume rejects added thought_level when absent originally and cold-rebuilds',
     'effort-switch': 'MCP resume switches effort on the same model and CLI with incremental history',
-    'effort-restore': 'MCP resume restores initial effort on the same model and CLI with incremental history' }[mode], fakeCliTest, async () => {
+    'effort-restore': 'MCP resume restores initial effort on the same model and CLI with incremental history',
+    'load-only': 'MCP load-only rotates bridge on session/load, ignores replayed updates and sends only incremental history',
+    'load-unconfirmed': 'unconfirmed MCP load cold-rebuilds once before prompt with complete history' }[mode], fakeCliTest, async () => {
     const host = resumeToolHost();
     const effortMode = mode.startsWith('effort-');
+    const loadMode = mode.startsWith('load-');
     const expectedEffort = mode === 'effort-switch' ? 'max' : 'high';
     const initialConfig = mode === 'no-effort-bad'
       ? "[config()[0], { category: 'thought', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }]"
       : mode.startsWith('no-effort') ? '[config()[0]]' : 'config()';
-    const resumeReply = mode === 'unconfirmed' ? '{}'
+    const attachReply = mode === 'unconfirmed' || mode === 'load-unconfirmed' ? '{}'
       : `{ configOptions: ${mode === 'no-effort' ? '[config()[0]]' : 'config()'} }`;
     await withPeer(`if (method === 'initialize') {
       respond({ protocolVersion: 1, agentCapabilities: {
-        sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true },
+        sessionCapabilities: ${loadMode ? '{}' : '{ resume: {} }'},
+        ${loadMode || ['confirmed', 'unconfirmed'].includes(mode) ? 'loadSession: true,' : ''} mcpCapabilities: { http: true },
       } });
       continue;
     }
@@ -1173,9 +1220,10 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       respond({ sessionId, configOptions: ${initialConfig} });
       continue;
     }
-    if (method === 'session/resume') {
+    if (method === 'session/resume' || method === 'session/load') {
+      if ((method === 'session/load') !== ${loadMode}) throw new Error('Unexpected attachment method');
       if (params.sessionId !== sessionId || params.cwd !== memo.cwd || params.mcpServers.length !== 1)
-        throw new Error('Wrong resume identity');
+        throw new Error('Wrong attachment identity');
       const next = params.mcpServers[0], old = memo.old;
       if (next.url === old.url || new URL(next.url).pathname === new URL(old.url).pathname ||
           next.headers[0].value === old.headers[0].value) throw new Error('Bridge did not rotate');
@@ -1194,7 +1242,12 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       try { const response = await post(old); oldRejected = response.status === 403 || response.status === 404; }
       catch { oldRejected = true; }
       if (!oldRejected) throw new Error('Old bridge remained accessible');
-      respond(${resumeReply});
+      if (method === 'session/load') {
+        chunk('message', 'stale-replayed-answer');
+        update('tool_call', { toolCallId: 'stale-tool-call', name: 'eligible', args: {}, rawInput: {}, status: 'pending' });
+        update('tool_call_update', { toolCallId: 'stale-tool-call', status: 'completed' });
+      }
+      respond(${attachReply});
       continue;
     }
     if (method === 'session/prompt') {
@@ -1235,19 +1288,22 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       }));
       next.tools[0].parameters.type = 'invalid'; // Must not alter the in-flight bridge's schema.
       const second = await pending;
-      assert.equal(second.find(event => event.type === 'text-delta')?.text, 'visible-two');
+      assert.deepEqual(second.filter(event => event.type === 'text-delta' || event.type === 'reasoning-delta')
+        .map(event => [event.type, event.text]), [['text-delta', 'visible-two']]);
       assert.deepEqual(second.at(-1), { type: 'finish', reason: { kind: 'stop' } });
       const rows = await transcript();
       const opens = rows.filter(row => row.method === 'session/new');
       const resumes = rows.filter(row => row.method === 'session/resume');
+      const loads = rows.filter(row => row.method === 'session/load');
       const prompts = rows.filter(row => row.method === 'session/prompt');
       const preRejected = ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
-      assert.equal(resumes.length, preRejected ? 0 : 1);
+      assert.equal(loads.length, loadMode ? 1 : 0, 'session/load is used once only when resume is not advertised');
+      assert.equal(resumes.length, loadMode || preRejected ? 0 : 1);
       assert.equal(prompts.length, 2, 'no speculative or duplicate prompt');
-      const cold = !['confirmed', 'no-effort', 'effort-switch', 'effort-restore'].includes(mode);
+      const cold = !['confirmed', 'no-effort', 'effort-switch', 'effort-restore', 'load-only'].includes(mode);
       assert.equal(opens.length, cold ? 2 : 1, 'cold rebuild exactly once on failed reattachment');
       assert.equal(new Set(prompts.map(row => row.pid)).size, cold ? 2 : 1);
-      if (!preRejected) assert.equal(resumes[0].pid, prompts[0].pid);
+      if (!preRejected) assert.equal((loadMode ? loads : resumes)[0].pid, prompts[0].pid);
       if (effortMode) {
         const firstPromptIdx = rows.findIndex(row => row.method === 'session/prompt');
         const setIdx = rows.findIndex((row, idx) => idx > firstPromptIdx &&
@@ -1270,6 +1326,7 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       } else {
         assert.doesNotMatch(secondText, /alpha|visible-one|\[Past assistant\]/);
       }
+      if (loadMode) assert.doesNotMatch(secondText, /stale-replayed-answer|stale-tool-call/);
     }, host.ctx, { trace: true, maxProcesses: 1 });
   });
 }

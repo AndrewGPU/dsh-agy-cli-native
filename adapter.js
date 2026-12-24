@@ -9,6 +9,10 @@ import { captureToolContext, createBridge } from './mcp.js';
 
 export const PROVIDER = 'agy-cli-native';
 const CATALOG_TTL_MS = 300_000;
+const CATALOG_FAILURE_TTL_MS = 3_000;
+const CATALOG_FAILURE_CODES = new Set([
+  'NOT_FOUND', 'SPAWN_FAILED', 'TRANSPORT', 'TIMEOUT', 'PROTOCOL', 'AGY_PROTOCOL_MISMATCH',
+]);
 const IDLE_TIMEOUT_MS = 600_000;
 const MAX_PROCESSES = 8;
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
@@ -150,6 +154,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   const toolContext = captureToolContext(ctx);
   let currentConfig;
   let cache;
+  let catalogFailure;
   let loading;
   let disposed;
   let warm; // At most one unbound, uninitialized CLI; never a session or bridge.
@@ -175,7 +180,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       invalidateCatalog();
       void discardWarm()?.catch(() => {});
       for (const entry of parked.values()) closeSoon(entry);
-    } else if (!catalogTtlMs) cache = undefined;
+    } else if (!catalogTtlMs) {
+      cache = undefined;
+      catalogFailure = undefined;
+    }
     if (previous?.idleTimeoutMs !== idleTimeoutMs) {
       for (const entry of parked.values()) armIdleTimer(entry);
       if (warm?.entry?.parkedAt) armIdleTimer(warm.entry);
@@ -389,6 +397,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
   function invalidateCatalog() {
     cache = undefined;
+    catalogFailure = undefined;
     stopCatalogLoad();
   }
 
@@ -415,6 +424,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   async function readCatalog({ backend, catalogTtlMs }, signal, refresh = false) {
     if (!refresh && cache && Date.now() - cache.loadedAt < catalogTtlMs) return cache.catalog;
     if (!loading) {
+      if (!refresh && catalogTtlMs > 0 && catalogFailure &&
+          Date.now() - catalogFailure.at < Math.min(CATALOG_FAILURE_TTL_MS, catalogTtlMs)) {
+        throw failure(catalogFailure.code);
+      }
+      catalogFailure = undefined;
       const record = { controller: new AbortController(), waiters: 0 };
       loading = record;
       record.promise = discover(backend, record).then(catalog => {
@@ -426,6 +440,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           cache = { catalog, loadedAt: Date.now() };
         }
         return catalog;
+      }).catch(error => {
+        if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0 &&
+            CATALOG_FAILURE_CODES.has(error?.code)) {
+          catalogFailure = { code: error.code, at: Date.now() };
+        }
+        throw error;
       }).finally(() => {
         if (loading === record) loading = undefined;
       });

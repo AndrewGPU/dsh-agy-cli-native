@@ -102,13 +102,14 @@ function normalizeAssistantContent(role, content) {
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
 const markedSource = value => typeof value === 'string' && value.trim() !== '';
 
-// One check, and only after kind/form already name a host snapshot or the model-selection notice.
+// One check, and only after kind/form already name a host snapshot or a pure host notice.
+const hostNoticeKinds = new Set(['model-selection', 'plan-mode', 'action-cards']);
 function isHostContext(message) {
   if (message?.role !== 'user') return false;
   const kind = message.source?.kind;
   const form = message.source?.form;
   if (!markedSource(kind) || !markedSource(form)) return false;
-  if (!((form === 'snapshot' && kind !== 'user') || (kind === 'model-selection' && form === 'notice'))) return false;
+  if (!((form === 'snapshot' && kind !== 'user') || (form === 'notice' && hostNoticeKinds.has(kind)))) return false;
   const content = message.content;
   if (!Array.isArray(content) || content.length === 0) return false;
   for (const block of content) {
