@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -41,6 +43,8 @@ test('discovers models, streams deltas, reuses verified history and isolates for
     const models = await adapter.listModels();
     assert.deepEqual(models.map(({ id }) => id), ['fake-fast', 'fake-pro']);
     assert.deepEqual(models[1].inputModalities, ['text', 'image']);
+    assert.deepEqual(adapter.imageRequestTarget(provider, options.model, { width: 4096, height: 3072, bytes: 5_000_000 }),
+      { width: 2048, height: 2048, maxImageBytes: 2_000_000, imageTargetBytes: 2_000_000 });
     assert.deepEqual(await adapter.resolveModel(provider, options.model), models[1]);
     assert.deepEqual(models.map(row => row.reasoning.efforts.map(({ id }) => id)), [['high', 'low'], ['high', 'medium']]);
     assert.ok(models.every(row => !Object.hasOwn(row.reasoning, 'defaultEffort')));
@@ -148,12 +152,13 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }
 `, { mode: 0o700 });
-    adapter = createAdapter(class {}, ctx, { binary: executable, idleTimeoutMs: 3000, ...config });
+    const settings = { binary: executable, idleTimeoutMs: 3000, ...config };
+    adapter = createAdapter(class {}, ctx, settings);
     const stream = (text = 'test', overrides) => adapter.stream({
       provider, model: 'fake-fast', sessionId: 'test-session', messages: [user(text)], ...overrides,
     });
     const transcript = async () => (await readFile(tracePath, 'utf8')).trimEnd().split('\n').map(line => JSON.parse(line));
-    await run({ adapter, stream, transcript });
+    await run({ adapter, stream, transcript, settings });
   } finally {
     try { await adapter?.dispose(); }
     finally {
@@ -894,6 +899,36 @@ test('limits active processes to eight by default and at most, or to a lower con
       }
     }, {}, { idleTimeoutMs: 30_000, ...config });
   }
+});
+
+test('parked CLI eviction prefers closed sessions for full pools and pool shrink', fakeCliTest, async t => {
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', String(process.pid));
+    respond({ stopReason: 'end_turn' });
+  }`, async ({ stream, settings }) => {
+    const reply = async (text, overrides) => (await collect(stream(text, overrides)))
+      .find(event => event.type === 'text-delta').text;
+    const history = (text, reply) => [user(text), message('assistant', reply)];
+    const closeIdle = async peerReply => {
+      const child = spawn.mock.calls.at(-1).this;
+      assert.equal(child.pid, Number(peerReply));
+      const closed = once(child, 'close');
+      child.stdin.end();
+      await closed;
+    };
+    const a1 = await reply('hello-A', { sessionId: 'session-A' });
+    const b1 = await reply('hello-B', { sessionId: 'session-B' });
+    await closeIdle(b1);
+    const c1 = await reply('hello-C', { sessionId: 'session-C' });
+    const a2 = await reply('again-A', { sessionId: 'session-A', messages: [...history('hello-A', a1), user('again-A')] });
+    settings.maxProcesses = 3;
+    const d1 = await reply('hello-D', { sessionId: 'session-D' });
+    await closeIdle(d1);
+    settings.maxProcesses = 2;
+    const c2 = await reply('again-C', { sessionId: 'session-C', messages: [...history('hello-C', c1), user('again-C')] });
+    assert.deepEqual({ a2, c2 }, { a2: a1, c2: c1 });
+  }, {}, { maxProcesses: 2 });
 });
 
 test('explicit iterator return cancels a pending prompt and releases its session key', fakeCliTest, async () => {

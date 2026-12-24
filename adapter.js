@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { spawnAgy } from './rpc.js';
-import { buildPrompt, prepareHistory, snapshot, snapshotPrepared } from './messages.js';
+import { buildPrompt, prepareHistory, promptImageTarget, snapshot, snapshotPrepared } from './messages.js';
 import { openSession } from './models.js';
 import { captureToolContext, createBridge } from './mcp.js';
 
@@ -306,7 +306,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     while (entries.size >= currentConfig.maxProcesses) {
       checkLive(signal);
       const unused = discardWarm();
-      const idle = parked.values().next().value;
+      const idle = parkedVictim();
       const closing = [...entries].find(entry => entry.closing)?.closing;
       if (!unused && !closing && !idle) throw failure('AGY_POOL_BUSY');
       await waitFor(unused ?? closing ?? close(idle), signal);
@@ -327,6 +327,15 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     // Ownership is handed to the caller before awaiting spawn.
     void entry.spawn.catch(() => {});
     return entry;
+  }
+
+  function parkedVictim() {
+    let idle;
+    for (const entry of parked.values()) {
+      if (entry.rpc?.closed) return entry;
+      idle ??= entry;
+    }
+    return idle;
   }
 
   function takeParked(key, backend) {
@@ -352,9 +361,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     let excess = [...entries].filter(entry => !entry.closing).length - currentConfig.maxProcesses;
     // Active turns can finish using the snapshot they started with.
     if (excess > 0 && warm) { void discardWarm()?.catch(() => {}); excess--; }
-    for (const entry of parked.values()) {
-      if (excess-- <= 0) break;
-      closeSoon(entry);
+    while (excess > 0) {
+      const idle = parkedVictim();
+      if (!idle) break;
+      closeSoon(idle);
+      excess--;
     }
   }
 
@@ -802,6 +813,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   return new class extends LlmAdapter {
     providerInfo() { return { id: PROVIDER, name: 'Antigravity CLI Native' }; }
     providerRetryPolicy() { return RETRY_POLICY; }
+    imageRequestTarget() { return promptImageTarget(); }
     async refreshCatalog(signal) {
       return (await this.refreshCatalogStatus(signal)).models;
     }

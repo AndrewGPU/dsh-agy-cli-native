@@ -10,6 +10,10 @@ function attachmentNote(kind, ref, reason) {
   return text(`[${kind}${label}${size}: ${reason}]`);
 }
 
+export function promptImageTarget(maxBytes = ATTACHMENT_LIMIT) {
+  return { width: 2048, height: 2048, maxImageBytes: maxBytes, imageTargetBytes: maxBytes };
+}
+
 async function attachmentBlock(block, current, { attachments, capabilities, signal, budget }) {
   const { attachment: ref, type } = block;
   if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
@@ -23,7 +27,7 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
     if (capabilities?.image !== true) return note('ACP agent does not accept images');
     if (typeof attachments?.readImageRequest !== 'function') return note('host image reader unavailable');
     if (!maxBytes) return note('prompt attachment budget exhausted');
-    const target = { width: 2048, height: 2048, maxImageBytes: maxBytes, imageTargetBytes: maxBytes };
+    const target = promptImageTarget(maxBytes);
     let image;
     try {
       image = await attachments.readImageRequest(ref, target, signal);
@@ -104,7 +108,7 @@ const markedSource = value => typeof value === 'string' && value.trim() !== '';
 
 // One pure-text check, only after kind/form name host context; snapshots take the form branch.
 const hostContextForms = new Map([
-  ['model-selection', 'notice'], ['plan-mode', 'notice'], ['action-cards', 'notice'],
+  ['model-selection', 'notice'], ['cua-activity', 'notice'], ['plan-mode', 'notice'], ['action-cards', 'notice'],
   ['agent-instructions', 'instructions'], ['skill-invocation', 'instructions'],
   ['skill-catalog', 'catalog'], ['session-reference', 'recall'], ['plugin-reference', 'recall'],
 ]);

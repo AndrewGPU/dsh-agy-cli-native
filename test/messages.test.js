@@ -380,6 +380,7 @@ test('host context tail keeps the adjacent user current without reviving older a
   const notice = noticeFor('model-selection', '[model changed: a to b]');
   const planNotice = noticeFor('plan-mode', '[plan mode: review plan]');
   const actionNotice = noticeFor('action-cards', '[action card: approve]');
+  const cuaNotice = noticeFor('cua-activity', '[computer use activity update]');
   const runtime = snap('runtime-context', '<system-reminder>runtime</system-reminder>');
   const context = (kind, form, body) => ({ role: 'user', content: [text(body)], source: { kind, form } });
   const instructions = context('agent-instructions', 'instructions', '<system-reminder>agent instructions</system-reminder>');
@@ -388,7 +389,7 @@ test('host context tail keeps the adjacent user current without reviving older a
   const recall = context('session-reference', 'recall', '## Referenced sessions\nrecalled');
   const pluginRecall = context('plugin-reference', 'recall', '## Referenced plugins\nrecalled');
   const tail = [notice, instructions, runtime, invocation, catalog, snap('time-context', '<system-reminder>time</system-reminder>'),
-    recall, pluginRecall, snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice];
+    recall, pluginRecall, snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice, cuaNotice];
   const updates = dev({ type: 'tool-addition', toolName: 'lookup' });
   const current = user(image, text('see this'));
   const other = { ...image, attachment: { ...image.attachment, attachmentId: `sha256:${'c'.repeat(64)}` } };
@@ -405,7 +406,8 @@ test('host context tail keeps the adjacent user current without reviving older a
     '<system-reminder>agent instructions</system-reminder>', '<system-reminder>runtime</system-reminder>',
     '<skill_content>invoked skill</skill_content>', '<available_skills>catalog</available_skills>',
     'time</system-reminder>', '## Referenced sessions\nrecalled', '## Referenced plugins\nrecalled',
-    'tmux</system-reminder>', '[plan mode: review plan]', '[action card: approve]'];
+    'tmux</system-reminder>', '[plan mode: review plan]', '[action card: approve]',
+    '[computer use activity update]'];
   let cursor = -1;
   for (const marker of markers) {
     const index = joined.indexOf(marker, cursor + 1);
@@ -441,10 +443,11 @@ test('host context tail keeps the adjacent user current without reviving older a
     user(text('<system-reminder>runtime</system-reminder>')),
     { role: 'user', content: [text('plain notice')], source: { kind: 'agent-message', form: 'notice' } },
     { role: 'user', content: [text('hook notice')], source: { kind: 'webhook', form: 'notice' } },
-    ...[['skill-catalog', 'instructions'], ['agent-instructions', 'catalog'], ['skill-invocation', 'recall'], ['session-reference', 'notice'], ['plan-mode', 'summary']]
+    ...[['skill-catalog', 'instructions'], ['agent-instructions', 'catalog'], ['skill-invocation', 'recall'], ['session-reference', 'notice'], ['plan-mode', 'summary'], ['cua-activity', 'instructions']]
       .map(([kind, form]) => ({ ...user(text('wrong pair')), source: { kind, form } })),
     { role: 'user', content: [text('mixed'), other], source: { kind: 'session-reference', form: 'recall' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'action-cards', form: 'notice' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'cua-activity', form: 'notice' } },
     { role: 'user', content: [text('user snapshot')], source: { kind: 'user', form: 'snapshot' } },
     { role: 'user', content: [text('blank source')], source: { kind: '   ', form: 'snapshot' } },
     { role: 'user', content: [text('')], source: { kind: 'runtime-context', form: 'snapshot' } },
