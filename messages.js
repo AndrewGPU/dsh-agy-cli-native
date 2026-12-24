@@ -100,18 +100,38 @@ function normalizeAssistantContent(role, content) {
 }
 
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
+const markedSource = value => typeof value === 'string' && value.trim() !== '';
 
-// DSH may append one pure tool update message after the current user.
-// This identifies a request, not an allowed incremental tail.
-function requestUserIndex(messages, end = messages.length) {
-  const last = messages[end - 1];
-  if (last?.role === 'user') return end - 1;
-  if (end < 2 || last?.role !== 'developer' || messages[end - 2]?.role !== 'user'
-      || !Array.isArray(last.content) || !last.content.length) return -1;
-  for (const block of last.content) {
-    if ((block?.type !== 'tool-addition' && block?.type !== 'tool-removal') || !validToolName(block.toolName)) return -1;
+// One check, and only after kind/form already name a host snapshot or the model-selection notice.
+function isHostContext(message) {
+  if (message?.role !== 'user') return false;
+  const kind = message.source?.kind;
+  const form = message.source?.form;
+  if (!markedSource(kind) || !markedSource(form)) return false;
+  if (!((form === 'snapshot' && kind !== 'user') || (kind === 'model-selection' && form === 'notice'))) return false;
+  const content = message.content;
+  if (!Array.isArray(content) || content.length === 0) return false;
+  for (const block of content) {
+    if (block?.type !== 'text' || typeof block.text !== 'string' || block.text.length === 0) return false;
   }
-  return end - 2;
+  return true;
+}
+
+// Host context may follow the current user, then one pure developer tool update.
+// Stop there. Do not walk past any other role.
+function requestUserIndex(messages, end = messages.length) {
+  let index = end - 1;
+  if (index < 0) return -1;
+  const last = messages[index];
+  if (last?.role === 'developer') {
+    if (!Array.isArray(last.content) || last.content.length === 0) return -1;
+    for (const block of last.content) {
+      if ((block?.type !== 'tool-addition' && block?.type !== 'tool-removal') || !validToolName(block.toolName)) return -1;
+    }
+    index--;
+  } else if (last?.role !== 'user') return -1;
+  while (index >= 0 && isHostContext(messages[index])) index--;
+  return index >= 0 && messages[index]?.role === 'user' ? index : -1;
 }
 
 // Keep the same run boundaries for replay and history verification.
@@ -149,7 +169,8 @@ export async function buildPrompt(messages, { attachments, capabilities, signal 
         if (content.length) label = leading ? `[${role} context]\n` : `[Historical ${role} message — context only]\n`;
         break;
       case 'user':
-        if (!plain) label = index === current ? '[Current user]\n' : '[Past user]\n';
+        if (isHostContext(message)) label = '[Host context]\n';
+        else if (!plain) label = index === current ? '[Current user]\n' : '[Past user]\n';
         break;
       case 'assistant':
         // Add the replay header later, so reasoning-only messages leave no replay trace.
@@ -248,6 +269,7 @@ function updateInputHash(hash, message, leading) {
   // model-facing content, not IDs, provider metadata, hidden reasoning or object identity.
   const entry = role === 'tool' ? [role, toolCallId, isError === true, visible]
     : role === 'system' || role === 'developer' ? [role, content.length > 0, visible]
+    : isHostContext(message) ? [role, message.source.kind, message.source.form, visible]
     : [role, visible];
   hash.update(JSON.stringify(entry)).update('\n');
   return true;
@@ -292,6 +314,9 @@ export function prepareHistory(messages, previous) {
   let firstNewUser = messages.length;
   while (firstNewUser > 0 && messages[firstNewUser - 1]?.role === 'user') firstNewUser--;
   if (firstNewUser === messages.length) return;
+  // A tail of only host snapshots or notices is not a new user turn. A trailing
+  // developer update still is not one either: the walk above never consumes it.
+  if (requestUserIndex(messages) < firstNewUser) return;
   let assistantIndex = firstNewUser - 1;
   while (assistantIndex > 0 && isHiddenAssistant(messages[assistantIndex])) assistantIndex--;
   let prevEnd = assistantIndex;

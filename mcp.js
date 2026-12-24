@@ -388,6 +388,8 @@ export async function createBridge(ctx, toolContext) {
   let hostAgent;
   let acpSession;
   let closing;
+  // Survives unbind so the adapter can see this turn's evidence. bind() clears it.
+  let executed = false;
 
   function unbind() {
     const current = lease;
@@ -400,6 +402,7 @@ export async function createBridge(ctx, toolContext) {
   }
 
   function bind(options, acpSessionId, adapterSignal) {
+    executed = false;
     unbind();
     if (closing || (adapterSignal !== undefined && !(adapterSignal instanceof AbortSignal))) return false;
     if (acpSessionId !== undefined && (!string(acpSessionId) || (acpSession && acpSession !== acpSessionId))) {
@@ -599,6 +602,7 @@ export async function createBridge(ctx, toolContext) {
         try {
           // Do not pass `log`: MCP calls execute while the assistant response is
           // still streaming, and ToolBatchInput.log is for committed model calls.
+          executed = true;
           return await tools.execute({
             calls: [{ type: 'tool-call', id, name: tool.name, arguments: JSON.stringify(args) }],
             agent, signal, ...(toolSet === undefined ? {} : { toolSet }), ...(toolStep === undefined ? {} : { toolStep }),
@@ -722,5 +726,6 @@ export async function createBridge(ctx, toolContext) {
         [...current.seen.values()].every(pending => pending.finished && !pending.grant && !pending.inflight);
     },
     get listed() { return !!(!closing && live(lease) && !lease.withdrawn && lease.listed); },
+    get executed() { return executed; },
   };
 }

@@ -57,6 +57,14 @@ test('discovers models, streams deltas, reuses verified history and isolates for
     assert.notEqual(aux.pid, initial.pid);
     assert.equal(aux.promptCount, 1);
     assert.ok(aux.textLength > initial.textLength);
+    const tool = Object.freeze({ name: 'lookup', description: 'prefix only', parameters: Object.freeze({ type: 'object' }) });
+    const tools = Object.freeze([tool]);
+    const toolHistory = Object.freeze({ marker: 'host-history' });
+    const compacted = stats(await run([user('test:stats compact')], { purpose: 'compaction', tools, toolHistory }));
+    assert.notEqual(compacted.pid, initial.pid);
+    assert.equal(compacted.promptCount, 1);
+    assert.equal(tools[0], tool);
+    assert.equal(toolHistory.marker, 'host-history');
     assert.deepEqual(stats(await run(continuation)), { ...initial, promptCount: 2 });
 
     const fork = stats(await run([user(), message('assistant', `${first[3].block.text} (edited)`), user()]));
@@ -230,6 +238,20 @@ test('cold start snapshots nested text and attachment data in shallow-frozen mes
       { type: 'text', text: '[image "original": ACP agent does not accept images]' },
     ]);
     assert.deepEqual(prompts[1].prompt, [{ type: 'text', text: 'follow' }]);
+    await collect(stream('ignored', { sessionId: 'context-tail', messages: [
+      { role: 'user', content: [
+        { type: 'text', text: 'see this' },
+        { type: 'image', attachment: { attachmentId: 'current-image', name: 'now' } },
+      ] },
+      { role: 'user', content: [{ type: 'text', text: '<system-reminder>runtime</system-reminder>' }],
+        source: { kind: 'runtime-context', form: 'snapshot', sections: [{ name: 'runtime-context', text: 'section-secret' }] } },
+    ] }));
+    const tail = (await transcript()).filter(row => row.method === 'session/prompt').at(-1).prompt;
+    assert.deepEqual(tail, [
+      { type: 'text', text: '[Current user]\nsee this' },
+      { type: 'text', text: '[image "now": ACP agent does not accept images]' },
+      { type: 'text', text: '\n\n[Host context]\n<system-reminder>runtime</system-reminder>' },
+    ]);
   }, {}, { trace: true });
 });
 
@@ -340,9 +362,13 @@ test('normalizes peer cancellation and rejects unadvertised native tools', fakeC
     await assert.rejects(collect(stream('cancel')), { code: 'ABORTED', name: 'AbortError' });
     await assert.rejects(collect(stream('canceled')), { code: 'ABORTED', name: 'AbortError' });
     await assert.rejects(collect(stream('tool')), { code: 'AGY_NATIVE_TOOL_DENIED' });
-    await assert.rejects(collect(stream('tool', {
-      tools: [{ name: 'fake', description: 'Not a live DSH tool', parameters: { type: 'object' } }],
-    })), { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
+    const hostedTools = [{ name: 'fake', description: 'Not a live DSH tool', parameters: { type: 'object' } }];
+    await assert.rejects(collect(stream('tool', { tools: hostedTools })), { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
+    await assert.rejects(collect(stream('tool', { purpose: 'aux', tools: hostedTools })), { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
+    await assert.rejects(collect(stream('tool', { purpose: 'summary', tools: hostedTools })), { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
+    await assert.rejects(collect(stream('tool', { purpose: 'compaction', tools: {} })), { code: 'AGY_INVALID_REQUEST' });
+    await assert.rejects(collect(stream('tool', { purpose: 'compaction', tools: hostedTools })), { code: 'AGY_NATIVE_TOOL_DENIED' });
+    assert.equal(hostedTools[0].name, 'fake');
   });
 });
 
@@ -489,7 +515,9 @@ test('lists live DSH tools eagerly and executes a verified ACP/MCP tool exactly 
 
 test('model can correct a host tool error and use another authorized tool in the same turn', fakeCliTest, async () => {
   let assemble;
-  const agent = { session: { id: 'test-session' } };
+  const agent = { session: { id: 'test-session', limit: 1000, requestHeader() {
+    return { config: { provider, model: 'fake-fast', maxTokens: this.limit } };
+  } } };
   const tools = ['first', 'second'].map(name => ({ name, description: `Fixture ${name}`,
     parameters: { type: 'object', properties: { n: { type: 'number' } }, required: ['n'] } }));
   const toolStep = { agent, declarations: tools, declares: definition => tools.includes(definition) };
@@ -536,7 +564,18 @@ test('model can correct a host tool error and use another authorized tool in the
     respond({ sessionId, configOptions: config() });
     continue;
   }
-  if (method === 'session/prompt') { memo.promptId = id; ask(0); continue; }
+  if (method === 'session/prompt') {
+    memo.promptId = id;
+    const text = params.prompt.at(-1)?.text;
+    if (text === 'idle') {
+      chunk('message', 'visible');
+      send({ id, result: { stopReason: 'max_tokens', usage: { inputTokens: 4, outputTokens: 2 } } });
+      continue;
+    }
+    memo.limit = text === 'limit';
+    ask(0);
+    continue;
+  }
   if (id === 'permission-0') {
     if (result?.outcome?.optionId !== 'once') throw new Error('First call not authorized once');
     const value = await requestMcp('first', { n: 1 });
@@ -555,6 +594,11 @@ test('model can correct a host tool error and use another authorized tool in the
     if (value?.content?.[0]?.text !== 'second succeeded' || (await requestMcp('second', { n: 2 })).isError !== true)
       throw new Error('Second call failed or reused permission');
     update('tool_call_update', { toolCallId: 'recovery-1', status: 'completed' });
+    if (memo.limit) {
+      chunk('message', 'visible');
+      send({ id: memo.promptId, result: { stopReason: 'max_tokens', usage: { inputTokens: 4, outputTokens: 2 } } });
+      continue;
+    }
     chunk('message', 'recovered:' + value.content[0].text);
     send({ id: memo.promptId, result: { stopReason: 'end_turn' } });
     continue;
@@ -566,6 +610,19 @@ test('model can correct a host tool error and use another authorized tool in the
     assert.deepEqual(calls, ['first', 'second'], 'host executes each authorized call only once');
     assert.equal(events.find(event => event.type === 'text-delta')?.text, 'recovered:second succeeded');
     assert.deepEqual(events.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    const run = (text, maxTokens) => stream(text, { signal, tools, maxTokens });
+    const truncated = [];
+    await assert.rejects((async () => {
+      for await (const event of run('limit', 100)) truncated.push(event);
+    })(), { code: 'AGY_EXECUTED_TURN_TRUNCATED' });
+    assert.equal(truncated.some(event => event.type === 'block-end'), true);
+    assert.deepEqual(truncated.find(event => event.type === 'usage')?.usage, { inputTokens: 4, outputTokens: 2, totalTokens: 6 });
+    assert.equal(truncated.some(event => event.type === 'finish'), false);
+    agent.session.limit = 100;
+    assert.deepEqual((await collect(run('limit', 100))).at(-1), { type: 'finish', reason: { kind: 'max-tokens' } });
+    agent.session.limit = 1000;
+    assert.deepEqual((await collect(run('idle', 100))).at(-1), { type: 'finish', reason: { kind: 'max-tokens' } });
+    assert.deepEqual(calls, ['first', 'second', 'first', 'second', 'first', 'second']);
   }, ctx);
 });
 
@@ -604,6 +661,8 @@ test('probes each advertised model in one unprompted session and keeps successfu
     const catalogConfig = () => {
       const options = config();
       options[0].options[0].options.splice(1, 0,
+        { value: ' padded', name: 'Pad' }, { value: 'padded ', name: 'Trail' },
+        { value: 'bad' + String.fromCharCode(1), name: 'Ctrl' }, { value: 'model name/x', name: 'Spaced' },
         { value: 'fake-broken', name: 'Broken' }, { value: 'fake-plain', name: 'Plain' });
       options[0].options[0].options.at(-1).name = 'Pro ' + process.pid;
       if (model === 'fake-plain') options.pop();
@@ -639,7 +698,9 @@ test('probes each advertised model in one unprompted session and keeps successfu
   `, async ({ adapter, stream, transcript }) => {
     const models = await adapter.listModels();
     assert.deepEqual(models.map(({ id, reasoning }) => [id, reasoning?.efforts]), [
-      ['fake-fast', [{ id: 'low', name: 'Low' }]], ['fake-broken', undefined], ['fake-plain', undefined],
+      ['fake-fast', [{ id: 'low', name: 'Low' }]],
+      ['model name/x', [{ id: 'low', name: 'Low' }]],
+      ['fake-broken', undefined], ['fake-plain', undefined],
       ['fake-pro', [{ id: 'careful', name: 'Careful' }, { id: 'vendor/deep-v2', name: 'Deep v2' }]],
     ]);
     assert.ok(!Object.hasOwn(models.at(-1).reasoning, 'defaultEffort'));
@@ -651,14 +712,15 @@ test('probes each advertised model in one unprompted session and keeps successfu
     assert.equal(opens[0].mcpCount, 0);
     assert.equal(opens[0].toolCount, 0);
     const setters = first.filter(row => row.method === 'session/set_config_option');
-    assert.deepEqual(setters.map(row => row.value).sort(), ['fake-broken', 'fake-plain', 'fake-pro']);
+    assert.deepEqual(setters.map(row => row.value), ['model name/x', 'fake-broken', 'fake-plain', 'fake-pro']);
     assert.ok(setters.every(row => row.sessionId === 'fake-session' && row.configId === 'model'));
     assert.ok(first.every(({ method }) => ['initialize', 'session/new', 'session/set_config_option'].includes(method)));
 
     assert.deepEqual(await adapter.listModels(), models);
     assert.deepEqual(await adapter.resolveModel(provider, 'fake-pro'), models.at(-1));
     assert.deepEqual(await transcript(), first);
-    const { models: refreshed, agentInfo } = await adapter.refreshCatalogStatus();
+    const { models: refreshed, agentInfo, acpDeclared } = await adapter.refreshCatalogStatus();
+    assert.deepEqual(acpDeclared, { image: false, httpMcp: false, resume: false });
     const rows = await transcript();
     const sessions = rows.filter(row => row.method === 'session/new');
     assert.equal(sessions.length, 2);
@@ -677,16 +739,24 @@ test('keeps a legacy ACP catalog without effort metadata and still selects its m
   await withPeer(`
     if (method === 'session/new') {
       respond({ sessionId, models: { currentModelId: model, availableModels: [
-        { modelId: 'fake-fast', name: 'Fake Fast' }, { modelId: 'fake-pro', name: 'Fake Pro' },
+        { modelId: 'fake-fast', name: 'Fake Fast' }, { modelId: ' gemini-pad', name: 'Pad' },
+        { modelId: 'gemini-2.5 flash', name: 'Gemini' }, { modelId: 'claude-sonnet ', name: 'Trail' },
+        { modelId: 'claude-sonnet/4', name: 'Claude' }, { modelId: 'other' + String.fromCharCode(1), name: 'Ctrl' },
+        { modelId: 'fake-pro', name: 'Fake Pro' },
       ] } });
       continue;
     }
     if (method === 'session/set_model') { model = params.modelId; respond({}); }
     if (method === 'session/prompt') { chunk('message', model); respond({ stopReason: 'end_turn' }); }
   `, async ({ adapter, stream }) => {
-    const { models, agentInfo } = await adapter.refreshCatalogStatus();
+    const { models, agentInfo, acpDeclared } = await adapter.refreshCatalogStatus();
     assert.equal(agentInfo, undefined);
-    assert.deepEqual(models.map(row => [row.id, row.reasoning]), [['fake-fast', undefined], ['fake-pro', undefined]]);
+    assert.deepEqual(acpDeclared, { image: false, httpMcp: false, resume: false });
+    assert.deepEqual(models.map(row => [row.id, row.reasoning, row.context.contextWindow]), [
+      ['fake-fast', undefined, 131072], ['gemini-2.5 flash', undefined, 500000],
+      ['claude-sonnet/4', undefined, 200000], ['fake-pro', undefined, 131072],
+    ]);
+    assert.ok(models.every(row => row.defaultMaxTokens === undefined && row.context.defaultMaxTokens === undefined));
     const selected = await collect(stream('test', { model: 'fake-pro' }));
     assert.equal(selected.find(event => event.type === 'text-delta').text, 'fake-pro');
     await assert.rejects(collect(stream('test', { model: 'fake-pro', reasoningEffort: 'low' })),

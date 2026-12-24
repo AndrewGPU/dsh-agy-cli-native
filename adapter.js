@@ -44,6 +44,7 @@ const ERRORS = Object.freeze({
   AGY_POOL_BUSY: 'All Antigravity CLI process slots are in use.',
   AGY_OUTPUT_LIMIT: 'Antigravity CLI response exceeded the streaming output limit.',
   AGY_EMPTY_RESPONSE: 'Antigravity CLI ended the turn without a visible reply.',
+  AGY_EXECUTED_TURN_TRUNCATED: 'Antigravity CLI truncated this turn after a host tool had already run, so the turn is not replayed.',
   AGY_TURN_LIMIT: 'Antigravity CLI reached its turn request limit.',
   AGY_CLEANUP: 'Antigravity CLI temporary session could not be cleaned up.',
   AGY_FAILED: 'Antigravity CLI request failed.',
@@ -112,6 +113,24 @@ function parseUsage(value) {
     ...(cacheWriteTokens === undefined ? {} : { cacheWriteTokens }),
     ...(count(reasoningTokens) && reasoningTokens <= outputTokens ? { reasoningTokens } : {}),
   };
+}
+
+// The host may shrink maxTokens after advertising a context window. Only an
+// authorized tool turn can observe that, and only these three fields count.
+function outputLimitLowered(session, options) {
+  try {
+    // Call it on the session so a host method keeps its receiver.
+    const config = session?.requestHeader?.()?.config;
+    if (!config || typeof config !== 'object') return false;
+    const original = config.maxTokens;
+    const current = options.maxTokens;
+    return config.provider === options.provider && config.model === options.model
+      && Number.isSafeInteger(original) && original > 0
+      && Number.isSafeInteger(current) && current > 0 && current < original;
+  } catch {
+    // A missing or throwing header is an old host, not a failed request.
+    return false;
+  }
 }
 
 function finishReason(stop) {
@@ -431,9 +450,19 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     return { config, model: structuredClone(known) };
   }
 
+  // Copy the two source strings when present. Whether they name host context is decided in messages.js.
+  function projectedSource(message) {
+    if (message.role !== 'user') return;
+    const source = message.source;
+    if (!source || typeof source !== 'object' || Array.isArray(source)) return;
+    const { kind, form } = source;
+    if (typeof kind !== 'string' || typeof form !== 'string') return;
+    return { kind, form };
+  }
+
   // Snapshot only fields consumed by prompt construction and history matching.
-  // Hidden reasoning and host metadata never enter either path; attachments and
-  // less common block types retain their complete, isolated structures.
+  // Hidden reasoning and other host metadata stay out; attachments and less
+  // common block types retain their complete, isolated structures.
   function snapshotMessages(source) {
     return source.map(message => {
       if (!message || typeof message !== 'object') return structuredClone(message);
@@ -444,8 +473,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         if (type === 'reasoning' || type === 'thinking') return { type };
         return structuredClone(block);
       }) : structuredClone(sourceContent);
-      return { role: message.role, toolCallId: message.toolCallId,
+      const projected = { role: message.role, toolCallId: message.toolCallId,
         isError: message.isError, content };
+      const origin = projectedSource(message);
+      if (origin) projected.source = origin;
+      return projected;
     });
   }
 
@@ -479,9 +511,16 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           !Array.isArray(options.messages) ||
           (options.system != null && typeof options.system !== 'string') ||
           (options.tools != null && !Array.isArray(options.tools))) throw failure('AGY_INVALID_REQUEST');
-      const context = options.tools?.length ? toolContext.get(options) : undefined;
-      if (options.tools?.length && !context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+      // Compaction carries the conversation tools only as a prefix and forbids calls.
+      // Use an empty list before any bridge, clone, or session lookup. Do not copy
+      // toolHistory or write the host's objects. Every other purpose still needs context.
+      const compaction = options.purpose === 'compaction';
+      const tools = compaction ? [] : (options.tools ?? []);
+      const context = tools.length ? toolContext.get(options) : undefined;
+      if (tools.length && !context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
       const hostSession = context?.session;
+      // Before the first await: a later host change must not rewrite this decision.
+      const lowered = Boolean(context) && outputLimitLowered(hostSession, options);
       if (key !== undefined) {
         if (activeKeys.has(key)) throw failure('AGY_SESSION_BUSY');
         activeKeys.set(key, signal);
@@ -491,7 +530,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         { role: 'system', content: [{ type: 'text', text: options.system }] }, ...options.messages,
       ] : options.messages);
       const rawSettings = { model: options.model, effort: options.reasoningEffort,
-        tools: options.tools ?? [], toolHistory: options.toolHistory };
+        tools, toolHistory: compaction ? undefined : options.toolHistory };
       const sameToolOwner = !rawSettings.tools.length ||
         (entry?.resumableTools && context?.agent === entry.agentRef?.deref() &&
           hostSession === entry.hostSessionRef?.deref() && typeof entry.session?.resume === 'function');
@@ -683,6 +722,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       ensureRunning(scoped);
       // Preserve closed blocks and confirmed usage, but never commit an empty turn.
       if (response?.stopReason === 'end_turn' && !visible.some(text => text.trim())) throw failure('AGY_EMPTY_RESPONSE');
+      // A lowered ceiling plus a tool that already ran must not finish as
+      // max-tokens: the host would resend the turn and execute it again.
+      if (lowered && entry.bridge?.executed === true && response?.stopReason === 'max_tokens') {
+        throw failure('AGY_EXECUTED_TURN_TRUNCATED');
+      }
       // MCP HTTP has no ACP turn identifier: never carry a bridge across prompts.
       // A settled tool turn may retain only its ACP session and verified digest.
       if (key !== undefined && response.stopReason === 'end_turn' && !entry.rpc.closed &&

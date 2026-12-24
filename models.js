@@ -2,23 +2,30 @@ const PROVIDER = 'agy-cli-native';
 const PROTOCOL_VERSION = 1;
 const text = value => typeof value === 'string' && value.length > 0;
 const rows = value => Array.isArray(value) ? value : [];
+const unsafeLabel = /[\p{Cc}\p{Bidi_Control}]/u;
 
 function error(code, message) {
   return Object.assign(new Error(message), { code });
 }
 
-function choices(options, key = 'value') {
+function choices(options, key = 'value', model = false) {
   const entries = new Map();
   for (const option of rows(options)) {
     // ACP select options can be grouped. A group's name is only a display label.
     const members = key === 'value' && Array.isArray(option?.options) ? option.options : [option];
     for (const member of members) {
       const id = member?.[key];
-      if (!text(id) || entries.has(id)) continue;
+      // Model ids keep internal spaces. Effort ids still reject any whitespace.
+      const badId = !text(id) || /[\p{Cc}\p{Cf}]/u.test(id) || (model ? id !== id.trim() : /\s/u.test(id));
+      if (badId || entries.has(id)) continue;
+      const name = text(member.name) ? member.name : id;
+      const description = member.description;
+      // Names never accept controls. Only a model description may contain tabs or line breaks.
+      const badDescription = text(description) && unsafeLabel.test(model ? description.replace(/[\r\n\t]/g, '') : description);
       entries.set(id, {
         id,
-        name: text(member.name) ? member.name : id,
-        ...(text(member.description) ? { description: member.description } : {}),
+        name: name.trim() && !unsafeLabel.test(name) ? name : id,
+        ...(!badDescription && text(description) ? { description } : {}),
       });
     }
   }
@@ -40,22 +47,12 @@ function configEffort(result) {
 
 function modelChoices(result) {
   const option = configModel(result);
-  if (option) return option.type === 'select' ? choices(option.options) : new Map();
-  return choices(result.models?.availableModels, 'modelId');
+  if (option) return option.type === 'select' ? choices(option.options, 'value', true) : new Map();
+  return choices(result.models?.availableModels, 'modelId', true);
 }
 
 function effortChoices(option) {
-  const entries = option?.type === 'select' ? choices(option.options) : new Map();
-  for (const [id, choice] of entries) {
-    // Efforts are opaque ACP values, not a fixed DSH vocabulary. Keep them
-    // unchanged, but don't expose whitespace or control codes as selectors.
-    if (/[\s\p{Cc}\p{Cf}]/u.test(id)) entries.delete(id);
-    else {
-      if (!choice.name.trim() || /[\p{Cc}\p{Bidi_Control}]/u.test(choice.name)) choice.name = id;
-      if (/[\p{Cc}\p{Bidi_Control}]/u.test(choice.description ?? '')) delete choice.description;
-    }
-  }
-  return entries;
+  return option?.type === 'select' ? choices(option.options) : new Map();
 }
 
 function reasoning(result) {
@@ -70,7 +67,9 @@ function reasoning(result) {
 function confirmedOption(result, configId, value) {
   const matching = rows(result?.configOptions).filter(row => row?.id === configId);
   const option = matching[0];
-  return matching.length === 1 && option?.type === 'select' && option.currentValue === value && choices(option.options).has(value);
+  const model = configId === 'model' || option?.category === 'model';
+  return matching.length === 1 && option?.type === 'select' && option.currentValue === value
+    && choices(option.options, 'value', model).has(value);
 }
 
 function strictCurrentOption(result, ids, categories, value) {
@@ -107,6 +106,21 @@ function statusAgentInfo(info) {
   return { name, version };
 }
 
+// Same resume advertisement the live session uses. An object declares the
+// capability; it does not mean this session opened an MCP connection.
+function isDeclaredResume(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Conservative local budget so model-switch compaction has a context window
+// before the first usage update. Not a live provider limit or max output.
+function defaultContextWindowForModel(id) {
+  const key = id.toLowerCase();
+  if (key.startsWith('gemini-')) return 500_000;
+  if (key.startsWith('claude-')) return 200_000;
+  return 131_072;
+}
+
 /** Set up an ACP v1 client session. Authentication remains entirely with the local CLI. */
 export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   signal?.throwIfAborted();
@@ -119,12 +133,15 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   if (init?.protocolVersion !== PROTOCOL_VERSION) {
     throw error('AGY_PROTOCOL_MISMATCH', 'The local agy CLI did not negotiate ACP v1.');
   }
-  if (mcpServers.length && init.agentCapabilities?.mcpCapabilities?.http !== true) {
+  const httpMcpDeclared = init.agentCapabilities?.mcpCapabilities?.http === true;
+  if (mcpServers.length && !httpMcpDeclared) {
     throw error('AGY_MCP_UNSUPPORTED', 'The local agy CLI does not advertise ACP HTTP MCP support.');
   }
   const prompt = init.agentCapabilities?.promptCapabilities;
   const capabilities = Object.fromEntries(['image', 'audio', 'embeddedContext']
     .filter(key => typeof prompt?.[key] === 'boolean').map(key => [key, prompt[key]]));
+  const resumeDeclared = isDeclaredResume(init.agentCapabilities?.sessionCapabilities?.resume);
+  const acpDeclared = { image: capabilities.image === true, httpMcp: httpMcpDeclared, resume: resumeDeclared };
   let session = await rpc.request('session/new', sessionParams(cwd, mcpServers), { signal });
   signal?.throwIfAborted();
   if (!text(session?.sessionId)) {
@@ -142,11 +159,12 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     const current = option ? option.currentValue : session.models?.currentModelId;
     const models = [...modelChoices(session).values()].map(model => ({
       ...model, provider: PROVIDER, inputModalities: [...modalities],
+      context: { contextWindow: defaultContextWindowForModel(model.id) },
     }));
     const initial = (!option || confirmedOption(session, option.id, current)) && models.find(row => row.id === current);
     const initialReasoning = initial && reasoning(session);
     if (initialReasoning) initial.reasoning = initialReasoning;
-    const catalog = { models, ...(agentInfo && { agentInfo }) };
+    const catalog = { models, acpDeclared: { ...acpDeclared }, ...(agentInfo && { agentInfo }) };
     if (option?.type !== 'select') return catalog;
 
     for (const row of models) {
@@ -244,9 +262,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     }
   }
 
-  const resumeCapability = init.agentCapabilities?.sessionCapabilities?.resume;
-  const canResume = mcpServers.length > 0 && init.agentCapabilities?.mcpCapabilities?.http === true &&
-    resumeCapability !== null && typeof resumeCapability === 'object' && !Array.isArray(resumeCapability);
+  const canResume = mcpServers.length > 0 && httpMcpDeclared && resumeDeclared;
 
   async function resume(mcpServers, signal) {
     signal?.throwIfAborted();

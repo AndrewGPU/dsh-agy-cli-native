@@ -61,7 +61,7 @@ export function apply(ctx, config = {}) {
         description: 'Refresh the Antigravity CLI model catalog and report local component information.',
         recordInput: false,
         async handler({ signal } = {}) {
-          const { models, agentInfo } = await adapter.refreshCatalogStatus(signal);
+          const { models, agentInfo, acpDeclared } = await adapter.refreshCatalogStatus(signal);
           signal?.throwIfAborted?.();
           notifyModels();
           const lines = [
@@ -70,6 +70,10 @@ export function apply(ctx, config = {}) {
           ];
           // The adapter returns only the validated identity from this handshake.
           if (agentInfo) lines.push(`本机 ACP：${agentInfo.name}/${agentInfo.version}`);
+          const stated = key => acpDeclared?.[key] === true ? '已声明' : '未声明';
+          const confirmedEfforts = models.filter(model =>
+            Array.isArray(model?.reasoning?.efforts) && model.reasoning.efforts.length > 0).length;
+          lines.push(`ACP 握手声明：图片输入${stated('image')}，HTTP MCP ${stated('httpMcp')}，会话续接${stated('resume')}；已确认推理档位模型 ${confirmedEfforts} 个。能力声明不等于已连接或已授权。`);
           return { kind: 'success', text: lines.join('\n') };
         },
       };

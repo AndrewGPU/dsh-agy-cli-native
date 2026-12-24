@@ -334,3 +334,73 @@ test('prepareHistory skips hidden assistant messages around the previous answer'
     assert.equal(prefixLength([...first, assistant(text('a1')), extra, user(text('two'))], s1), 0);
   }
 });
+
+test('host context tail keeps the adjacent user current without reviving older attachments', async () => {
+  const snap = (kind, body) => ({
+    role: 'user', content: [text(body)],
+    source: { kind, form: 'snapshot', sections: [{ name: kind, text: 'section-secret' }] },
+  });
+  const notice = {
+    role: 'user', content: [text('[model changed: a to b]')],
+    source: { kind: 'model-selection', form: 'notice', summary: 'a → b' },
+  };
+  const tail = [notice, snap('runtime-context', '<system-reminder>runtime</system-reminder>'),
+    snap('time-context', '<system-reminder>time</system-reminder>'), snap('tmux', '<system-reminder>tmux</system-reminder>')];
+  const updates = dev({ type: 'tool-addition', toolName: 'lookup' });
+  const current = user(image, text('see this'));
+  const other = { ...image, attachment: { ...image.attachment, attachmentId: `sha256:${'c'.repeat(64)}` } };
+  const assistant = { role: 'assistant', content: [text('answer')] };
+  const reads = [];
+  const options = { capabilities: { image: true }, attachments: { async readImageRequest(ref) {
+    reads.push(ref.attachmentId);
+    return { data: Uint8Array.of(9), mediaType: 'image/png' };
+  } } };
+  const prompt = await buildPrompt([current, ...tail, updates], options);
+  assert.deepEqual(reads, [image.attachment.attachmentId]);
+  const joined = prompt.map(block => block.text ?? '').join('\n');
+  const markers = ['[Current user]\n', 'see this', '[Host context]\n[model changed: a to b]',
+    '<system-reminder>runtime</system-reminder>', 'time</system-reminder>', 'tmux</system-reminder>'];
+  let cursor = -1;
+  for (const marker of markers) {
+    const index = joined.indexOf(marker, cursor + 1);
+    assert.ok(index > cursor, marker);
+    cursor = index;
+  }
+  assert.equal(joined.includes('[Past user]'), false);
+  assert.equal(joined.includes('section-secret'), false);
+
+  const request = [current, ...tail, updates];
+  const saved = snapshot(request, 'answer');
+  const replay = [...request, assistant, user(text('next'))];
+  assert.equal(prefixLength(replay, saved), request.length + 1);
+  const untagged = replay.map(message => message.source ? { ...message, source: undefined } : message);
+  assert.equal(prefixLength(untagged, saved), 0);
+  const remeta = replay.map(message => message.source
+    ? { ...message, source: { kind: message.source.kind, form: message.source.form, sections: [{ name: 'changed' }] } }
+    : message);
+  assert.equal(prefixLength(remeta, saved), request.length + 1);
+  assert.equal(snapshot(tail, 'answer'), undefined);
+  const prior = snapshot([user(text('q'))], 'answer');
+  const answered = [user(text('q')), assistant];
+  assert.equal(prefixLength([...answered, tail[1]], prior), 0);
+  assert.equal(snapshot([...answered, ...tail], 'more'), undefined);
+  assert.equal(prefixLength([...answered, user(text('next')), tail[1]], prior), answered.length);
+  assert.equal(prefixLength([...answered, user(text('next')), updates], prior), 0);
+
+  for (const blocker of [
+    user(text('<system-reminder>runtime</system-reminder>')),
+    { role: 'user', content: [text('plain notice')], source: { kind: 'agent-message', form: 'notice' } },
+    { role: 'user', content: [text('user snapshot')], source: { kind: 'user', form: 'snapshot' } },
+    { role: 'user', content: [text('blank source')], source: { kind: '   ', form: 'snapshot' } },
+    { role: 'user', content: [text('')], source: { kind: 'runtime-context', form: 'snapshot' } },
+    { role: 'user', content: [text('impure'), other], source: { kind: 'runtime-context', form: 'snapshot' } },
+    assistant,
+    { role: 'tool', toolCallId: 'call-1', content: [text('tool')] },
+    { role: 'system', content: [text('system')] },
+    user(text('later real user')),
+  ]) {
+    reads.length = 0;
+    await buildPrompt([current, blocker], options);
+    assert.deepEqual(reads, blocker.content.some(block => block === other) ? [other.attachment.attachmentId] : []);
+  }
+});
