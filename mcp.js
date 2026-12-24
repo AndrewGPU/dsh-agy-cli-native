@@ -218,8 +218,9 @@ function compactSchema(schema, depth = 0) {
 
 // Large MCP catalogs exceed agy's eager tool budget, which drops the largest
 // tools first. The byte threshold is heuristic, not an exact token count.
-function compactLargeCatalog(tools) {
-  if (Buffer.byteLength(JSON.stringify([...tools.values()])) <= CATALOG_COMPACT_BYTES) return;
+function compactLargeCatalog(tools, wireDelta) {
+  const bytes = Buffer.byteLength(JSON.stringify([...tools.values()]));
+  if (Math.max(bytes, bytes + wireDelta) <= CATALOG_COMPACT_BYTES) return;
   for (const tool of tools.values()) {
     if (!KEEP_FULL_TOOLS.has(tool.name)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
     tool.inputSchema = compactSchema(tool.inputSchema);
@@ -274,6 +275,13 @@ function error(code, message) { return { error: { code, message } }; }
 function failure(text = 'The host tool failed or was denied.') {
   return { isError: true, content: [{ type: 'text', text }] };
 }
+function repeatNoticeText(message) {
+  if (!record(message) || message.role !== 'user' || !record(message.source) ||
+      message.source.kind !== 'repeat-tool-reminder' || message.source.form !== 'notice' ||
+      !Array.isArray(message.content) || message.content.length !== 1) return;
+  const [part] = message.content;
+  return part?.type === 'text' && typeof part.text === 'string' && part.text ? part.text : undefined;
+}
 async function modelContent(result, ctx, signal) {
   // This is the authoritative ToolExecutionResult, not ToolResultMessage
   // (the latter has an optional error flag in history).
@@ -319,8 +327,24 @@ async function modelContent(result, ctx, signal) {
       content.push(item);
     }
   }
-  if (failed) return content.length ? { isError: true, content } : failure();
-  return { content };
+  if (failed && !content.length) {
+    const [item] = failure().content;
+    remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
+    content.push(item);
+  }
+  // ToolBatch flattens every result's contexts; only the matched result's own
+  // official repeat notices follow its output, and they are optional.
+  for (const notice of Array.isArray(result.additionalContexts) ? result.additionalContexts : []) {
+    signal.throwIfAborted();
+    const text = repeatNoticeText(notice);
+    if (!text || text.length > remaining) continue;
+    const item = { type: 'text', text };
+    const size = Buffer.byteLength(JSON.stringify(item)) + 1;
+    if (size > remaining) continue;
+    remaining -= size;
+    content.push(item);
+  }
+  return failed ? { isError: true, content } : { content };
 }
 
 function abortsFor(req, res) {
@@ -426,8 +450,8 @@ export async function createBridge(ctx, toolContext) {
     const view = declaredView(context);
     for (const name of tools.keys()) if (!isDeclaredNow(registry, context, name, view, definitions)) tools.delete(name);
     if (signal.aborted || tools.size === 0) return false;
-    compactLargeCatalog(tools);
     const wireTools = new Map();
+    let wireDelta = 0;
     let serial = 0;
     for (const tool of tools.values()) {
       let name = tool.name;
@@ -438,8 +462,11 @@ export async function createBridge(ctx, toolContext) {
           name = tool.name.slice(0, nameLimit - suffix.length) + suffix;
         } while (context.declarations.has(name));
       }
-      wireTools.set(wirePrefix + name, tool);
+      const wireName = wirePrefix + name;
+      wireTools.set(wireName, tool);
+      wireDelta += wireName.length - tool.name.length;
     }
+    compactLargeCatalog(tools, wireDelta);
     const current = { request: { provider, sessionId, purpose, signal: options.signal }, context,
       tools, wireTools, seen: new Map(), grantSequence: 0, acpSessionId, adapterSignal, signal,
       listed: false, withdrawn: false, revocation: new AbortController(), onAbort: () => {

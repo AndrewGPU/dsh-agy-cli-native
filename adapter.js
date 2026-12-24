@@ -746,12 +746,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           yield { type: `${blockType}-delta`, index, text };
         }
       }
-      const reason = finishReason(response?.stopReason);
       if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: parts.join('') } };
       ensureRunning(scoped);
       const usage = parseUsage(response?.usage);
       if (usage) yield { type: 'usage', usage };
       ensureRunning(scoped);
+      const reason = finishReason(response?.stopReason);
       // Preserve closed blocks and confirmed usage, but never commit an empty turn.
       if (response?.stopReason === 'end_turn' && !visible.some(text => text.trim())) throw failure('AGY_EMPTY_RESPONSE');
       // A lowered ceiling plus a tool that already ran must not finish as

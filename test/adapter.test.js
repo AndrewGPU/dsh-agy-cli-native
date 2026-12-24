@@ -357,15 +357,29 @@ test('deducts cache from input only when the reported total confirms folded acco
 test('normalizes peer cancellation and rejects unadvertised native tools', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     const text = params.prompt[0].text;
-    if (text === 'cancel') respond({ stopReason: 'cancelled' });
-    else if (text === 'canceled') respond({ stopReason: 'canceled' });
-    else {
+    if (text === 'cancel' || text === 'canceled' || text === 'turn-limit') {
+      chunk('message', 'partial');
+      const stopReason = text === 'turn-limit' ? 'max_turn_requests' : text === 'cancel' ? 'cancelled' : 'canceled';
+      respond({ stopReason, usage: { inputTokens: 9, outputTokens: 4, cachedReadTokens: 2, totalTokens: 15 } });
+    } else {
       update('tool_call', { toolCallId: 'builtin', title: 'Fake native tool' });
       respond({ stopReason: 'end_turn' });
     }
-  }`, async ({ stream }) => {
-    await assert.rejects(collect(stream('cancel')), { code: 'ABORTED', name: 'AbortError' });
-    await assert.rejects(collect(stream('canceled')), { code: 'ABORTED', name: 'AbortError' });
+  }`, async ({ stream, transcript }) => {
+    const interrupted = async (text, code) => {
+      const events = [];
+      await assert.rejects((async () => {
+        for await (const event of stream(text)) events.push(event);
+      })(), code === 'ABORTED' ? { code, name: 'AbortError' } : { code });
+      assert.deepEqual(events.map(event => event.type),
+        ['block-start', 'text-delta', 'block-end', 'usage']);
+      assert.deepEqual(events.at(-1).usage,
+        { inputTokens: 9, outputTokens: 4, totalTokens: 15, cacheReadTokens: 2 });
+    };
+    await interrupted('cancel', 'ABORTED');
+    await interrupted('canceled', 'ABORTED');
+    await interrupted('turn-limit', 'AGY_TURN_LIMIT');
+    assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, 3);
     await assert.rejects(collect(stream('tool')), { code: 'AGY_NATIVE_TOOL_DENIED' });
     const hostedTools = [{ name: 'fake', description: 'Not a live DSH tool', parameters: { type: 'object' } }];
     await assert.rejects(collect(stream('tool', { tools: hostedTools })), { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
@@ -374,7 +388,7 @@ test('normalizes peer cancellation and rejects unadvertised native tools', fakeC
     await assert.rejects(collect(stream('tool', { purpose: 'compaction', tools: {} })), { code: 'AGY_INVALID_REQUEST' });
     await assert.rejects(collect(stream('tool', { purpose: 'compaction', tools: hostedTools })), { code: 'AGY_NATIVE_TOOL_DENIED' });
     assert.equal(hostedTools[0].name, 'fake');
-  });
+  }, {}, { trace: true });
 });
 
 test('rejects blank and thought-only end turns after usage without finishing or resending', fakeCliTest, async () => {

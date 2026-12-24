@@ -597,3 +597,61 @@ test('large tool lists compact descriptions only in projection', deadline, async
   f.authorize();
   assert.deepEqual(await f.call('allowed'), { content: [{ type: 'text', text: 'ok' }] });
 });
+
+test('catalog guard counts ACP wire-name delta at the 60 KiB boundary', deadline, async t => {
+  const limit = 60 * 1024;
+  for (const [name, target] of [['short_tool', limit - 4], ['l'.repeat(100), limit + 4]]) {
+    const tool = { name, description: 'Read fixture. Never expose secrets.',
+      parameters: { type: 'object', properties: { n: { type: 'integer' } } } };
+    const bytes = () => Buffer.byteLength(JSON.stringify({
+      name, description: tool.description, inputSchema: tool.parameters,
+    }));
+    const note = ' Neutral detail.';
+    tool.description += note + 'x'.repeat(target - bytes() - Buffer.byteLength(note) - 1) + '.';
+    assert.equal(bytes(), target);
+    const f = await fixture(t);
+    f.visible.set(name, tool);
+    f.toolStep.declarations.push(tool);
+    f.options.tools = [tool];
+    await f.assemble();
+    assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+    const { tools } = await f.request('tools/list');
+    assert.equal(tools.length, 1);
+    assert.equal(tools[0].description, 'Read fixture. Never expose secrets.');
+    assert.deepEqual(tools[0].inputSchema, tool.parameters);
+  }
+});
+
+test('MCP appends only matched-result repeat notices, once, preserving errors and budget', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const notice = (text, extra = {}) => ({ role: 'user', content: [{ type: 'text', text }],
+    source: { kind: 'repeat-tool-reminder', form: 'notice', summary: 'allowed × 3' }, ...extra });
+  const reminder = { type: 'text', text: 'repeat notice' };
+  const good = { ...notice(reminder.text), id: 'notice-id', meta: 'drop', content: [{ ...reminder, extra: 'drop' }] };
+  const other = notice('other call notice');
+  const bad = [
+    notice('wrong role', { role: 'assistant' }), notice('wrong form', { source: { kind: 'repeat-tool-reminder', form: 'banner' } }),
+    notice('wrong kind', { source: { kind: 'user', form: 'notice' } }),
+    notice('mixed text', { content: [{ type: 'text', text: 'mixed text' }, { type: 'image', data: 'AA==', mimeType: 'image/png' }] }),
+    notice('tool text', { role: 'tool', source: { kind: 'tool', toolCallId: 'x' }, content: [{ type: 'text', text: 'tool text' }] }),
+  ];
+  let failed = false, contexts = [good, ...bad];
+  f.tools.execute = async ({ calls }) => {
+    const result = failed ? { isError: true, content: [] } : { isError: false, content: [{ type: 'text', text: 'tool output' }] };
+    return { results: [{ callId: 'other-call', result: { isError: false, content: [], additionalContexts: [other] } },
+      { callId: calls[0].id, result: { ...result, additionalContexts: contexts } }],
+    additionalContexts: [other, ...contexts, notice('batch-only notice')], concluded: false };
+  };
+  const expected = first => ({ content: [{ type: 'text', text: first }, reminder] });
+  f.authorize();
+  assert.deepEqual(await f.call(), expected('tool output'));
+  failed = true;
+  f.authorize();
+  assert.deepEqual(await f.call(), { isError: true, content: expected('The host tool failed or was denied.').content });
+  failed = false;
+  contexts = [notice('x'.repeat(8 * 1024 * 1024))];
+  f.authorize();
+  assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'tool output' }] });
+});
