@@ -179,6 +179,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   let catalogFailure;
   let loading;
   let disposed;
+  const contextWindows = new Map();
   let warm; // At most one unbound, uninitialized CLI; never a session or bridge.
 
   function checkLive(signal) {
@@ -503,7 +504,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     checkBackend(config.backend, signal);
     const known = models.find(row => row.id === model);
     if (!known) throw failure('AGY_MODEL_NOT_FOUND');
-    return { config, model: structuredClone(known) };
+    return { config, model: withContextWindow(structuredClone(known)) };
+  }
+
+  function withContextWindow(model) {
+    const contextWindow = contextWindows.get(model.id);
+    if (contextWindow === undefined) return model;
+    return { ...model, context: { ...model.context, contextWindow } };
   }
 
   // Copy the two source strings when present. Whether they name host context is decided in messages.js.
@@ -713,6 +720,14 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           return;
         }
         // ACP usage_update reports context occupancy, not turn billing.
+        if (update?.sessionUpdate === 'usage_update') {
+          const { used, size: contextWindow } = update;
+          if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(contextWindow) &&
+              contextWindow > 0 && used <= contextWindow) {
+            contextWindows.set(settings.model, contextWindow);
+          }
+          return;
+        }
         const type = update?.sessionUpdate === 'agent_message_chunk' ? 'text' :
           update?.sessionUpdate === 'agent_thought_chunk' ? 'reasoning' : undefined;
         if (!type || update.content?.type !== 'text' || !nonempty(update.content.text)) return;
@@ -848,7 +863,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         const config = configSnapshot(signal);
         const catalog = await readCatalog(config, signal, true);
         checkBackend(config.backend, signal);
-        return structuredClone(catalog);
+        const copy = structuredClone(catalog);
+        copy.models = copy.models.map(withContextWindow);
+        return copy;
       } catch (error) { throw safeFailure(error, signal); }
     }
     async listModels(provider = PROVIDER) {
@@ -857,7 +874,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         const config = configSnapshot();
         const { models } = await readCatalog(config);
         checkBackend(config.backend);
-        return structuredClone(models);
+        return structuredClone(models).map(withContextWindow);
       } catch (error) { throw safeFailure(error); }
     }
     async resolveModel(provider, model, signal) {

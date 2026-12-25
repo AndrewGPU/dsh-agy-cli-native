@@ -194,6 +194,34 @@ test('streams ordered reasoning and text, ignores other sessions, and reports us
   });
 });
 
+test('remembers validated usage_update context capacity without emitting billing usage', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', 'ok');
+    update('usage_update', { used: -1, size: 99999 });
+    update('usage_update', { used: 1, size: 0 });
+    update('usage_update', { used: 5, size: 4 });
+    update('usage_update', { used: 1.5, size: 99999 });
+    update('usage_update', { used: 1, size: 99999.5 });
+    update('usage_update', { used: 12345, size: 23456 });
+    respond({ stopReason: 'end_turn', usage: { inputTokens: 2303, outputTokens: 26, cachedReadTokens: 9562,
+      cachedWriteTokens: 0, thoughtTokens: 24, totalTokens: 11891 } });
+  }`, async ({ adapter, stream }) => {
+    assert.equal((await adapter.resolveModel(provider, 'fake-fast')).context.contextWindow, 131072);
+    const events = await collect(stream());
+    assert.deepEqual(events.filter(event => event.type === 'usage'), [{
+      type: 'usage', usage: { inputTokens: 2303, outputTokens: 26, totalTokens: 11891,
+        cacheReadTokens: 9562, cacheWriteTokens: 0, reasoningTokens: 24 },
+    }]);
+    assert.ok(!JSON.stringify(events).includes('12345'));
+    assert.equal((await adapter.resolveModel(provider, 'fake-fast')).context.contextWindow, 23456);
+    assert.equal((await adapter.resolveModel(provider, 'fake-pro')).context.contextWindow, 131072);
+    const models = await adapter.listModels();
+    assert.deepEqual(models.map(row => row.context.contextWindow), [23456, 131072]);
+    const { models: refreshed } = await adapter.refreshCatalogStatus();
+    assert.deepEqual(refreshed.map(row => row.context.contextWindow), [23456, 131072]);
+  });
+});
+
 test('dense output keeps its first delta, order and block boundaries', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     chunk('message', 'first');
