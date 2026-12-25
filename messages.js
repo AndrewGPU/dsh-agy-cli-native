@@ -151,16 +151,6 @@ function budgetPrompt(prompt, groups) {
   const limit = hasTools ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
   const fits = blocks => Buffer.byteLength(JSON.stringify(blocks), 'utf8') + PROMPT_ENVELOPE_BYTES <= limit;
   const items = groups.map(group => ({ ...group, blocks: group.blocks.slice(), dropped: false }));
-  for (const group of items) {
-    if (group.role !== 'tool' || group.protected) continue;
-    if (!group.blocks.every(block => block?.type === 'text' && typeof block.text === 'string')) continue;
-    const joined = group.blocks.map(block => block.text).join('');
-    const bytes = Buffer.byteLength(joined, 'utf8');
-    if (bytes <= TOOL_RESULT_FOLD_BYTES) continue;
-    let folded = foldText(joined, TOOL_RESULT_FOLD_BYTES);
-    if (Buffer.byteLength(folded, 'utf8') > TOOL_RESULT_HARD_BYTES) folded = foldText(folded, TOOL_RESULT_HARD_BYTES);
-    group.blocks = [{ type: 'text', text: folded }];
-  }
   const render = () => {
     const rendered = [];
     let omittedRun = false;
@@ -177,6 +167,18 @@ function budgetPrompt(prompt, groups) {
   };
   let rendered = render();
   if (fits(rendered)) return rendered;
+  for (const group of items) {
+    if (group.role !== 'tool' || group.protected) continue;
+    if (!group.blocks.every(block => block?.type === 'text' && typeof block.text === 'string')) continue;
+    const joined = group.blocks.map(block => block.text).join('');
+    const bytes = Buffer.byteLength(joined, 'utf8');
+    if (bytes <= TOOL_RESULT_FOLD_BYTES) continue;
+    let folded = foldText(joined, TOOL_RESULT_FOLD_BYTES);
+    if (Buffer.byteLength(folded, 'utf8') > TOOL_RESULT_HARD_BYTES) folded = foldText(folded, TOOL_RESULT_HARD_BYTES);
+    group.blocks = [{ type: 'text', text: folded }];
+    rendered = render();
+    if (fits(rendered)) return rendered;
+  }
   for (const group of items) {
     if (group.protected) continue;
     group.dropped = true;

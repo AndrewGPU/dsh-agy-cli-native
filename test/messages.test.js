@@ -463,7 +463,7 @@ test('host context tail keeps the adjacent user current without reviving older a
   }
 });
 
-test('folds long historical tool results on UTF-8 boundaries and preserves the latest user message', async () => {
+test('preserves the middle of a long historical tool result when the prompt fits the budget', async () => {
   const body = 'HEAD-' + '中'.repeat(1000) + 'MIDDLE_SENTINEL' + '文'.repeat(1000) + '-TAIL';
   const toolResult = { role: 'tool', toolCallId: 'call-1', content: [text(body)] };
   const messages = [
@@ -475,12 +475,44 @@ test('folds long historical tool results on UTF-8 boundaries and preserves the l
   const before = structuredClone(messages);
   const prompt = await buildPrompt(messages, { outboundBudget: true });
   const replay = prompt.map(block => block.text).join('');
+  assert.ok(replay.includes(body));
   assert.ok(replay.includes('HEAD-'));
+  assert.ok(replay.includes('MIDDLE_SENTINEL'));
   assert.ok(replay.includes('-TAIL'));
-  assert.ok(replay.includes(`${Buffer.byteLength('\n\n[Historical tool result "call-1"; context only]\n' + body, 'utf8')} bytes omitted`));
-  assert.ok(!replay.includes('MIDDLE_SENTINEL'));
+  assert.ok(!replay.includes('bytes omitted'));
   assert.ok(!replay.includes('\uFFFD'));
   assert.ok(prompt.at(-1).text.endsWith('current request that must remain complete'));
+  assert.deepEqual(messages, before);
+});
+
+test('folds only the oldest oversized tool result needed to fit the prompt', async () => {
+  const toolCall = id => ({ role: 'assistant', content: [{ type: 'tool-call', id, name: 'lookup', arguments: '{}' }] });
+  const older = 'OLD-HEAD-' + '旧'.repeat(10_500) + '-OLD-MIDDLE-' + '就'.repeat(10_500) + '-OLD-TAIL';
+  const newer = 'NEW-HEAD-' + '新'.repeat(10_500) + '-NEW-MIDDLE-' + '近'.repeat(10_500) + '-NEW-TAIL';
+  const current = 'current user body must remain complete';
+  const messages = [
+    user(text('old request')),
+    toolCall('call-1'),
+    { role: 'tool', toolCallId: 'call-1', content: [text(older)] },
+    toolCall('call-2'),
+    { role: 'tool', toolCallId: 'call-2', content: [text(newer)] },
+    user(text(current)),
+  ];
+  const before = structuredClone(messages);
+  assert.ok(Buffer.byteLength(older + newer, 'utf8') > 120 * 1024);
+  const prompt = await buildPrompt(messages, { outboundBudget: true });
+  const replay = prompt.map(block => block.text).join('');
+  assert.ok(Buffer.byteLength(JSON.stringify(prompt), 'utf8') + 512 <= 120 * 1024);
+  assert.ok(replay.includes(`${Buffer.byteLength('\n\n[Historical tool result "call-1"; context only]\n' + older, 'utf8')} bytes omitted`));
+  assert.ok(replay.includes('OLD-HEAD-'));
+  assert.ok(replay.includes('-OLD-TAIL'));
+  assert.ok(!replay.includes('OLD-MIDDLE'));
+  assert.ok(replay.includes('NEW-HEAD-'));
+  assert.ok(replay.includes('NEW-MIDDLE-'));
+  assert.ok(replay.includes('-NEW-TAIL'));
+  assert.ok(replay.includes(current));
+  assert.ok(!replay.includes('[Earlier history omitted'));
+  assert.ok(!replay.includes('\uFFFD'));
   assert.deepEqual(messages, before);
 });
 

@@ -703,7 +703,7 @@ test('MCP forwards only terminal update_goal successes alongside unrelated repea
   assert.deepEqual(await call('update_goal', 'complete', [complete], true), ['goal failed']);
 });
 
-test('MCP strips terminal control noise, folds oversized tool text, and leaves short text unchanged', deadline, async t => {
+test('MCP strips terminal control noise, keeps tool text within the bridge limit, and leaves short text unchanged', deadline, async t => {
   const f = await fixture(t);
   await f.assemble();
   assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
@@ -729,11 +729,17 @@ test('MCP strips terminal control noise, folds oversized tool text, and leaves s
     text: '\u001b(B\u001bc\u001b[31mred\u001b[0m\u001b]8;;https://example.invalid\u0007link\u001b]8;;\u0007\n10%\r50%\r100%\r\n' }]),
   [{ type: 'text', text: 'redlink\n100%\n' }]);
   const long = 'START-' + 'é'.repeat(5000) + 'END';
-  const [folded] = await run([{ type: 'text', text: long }]);
+  assert.ok(Buffer.byteLength(long, 'utf8') > 8800);
+  const preserved = await run([{ type: 'text', text: long }]);
+  assert.deepEqual(preserved, [{ type: 'text', text: long }]);
+  assert.ok(!preserved[0].text.includes('bytes omitted'));
+  const oversized = 'START-' + 'é'.repeat(4_500_000) + 'END';
+  assert.ok(Buffer.byteLength(oversized, 'utf8') > 8 * 1024 * 1024);
+  const [folded] = await run([{ type: 'text', text: oversized }]);
   assert.equal(folded.type, 'text');
   assert.ok(folded.text.startsWith('START-'));
   assert.ok(folded.text.endsWith('END'));
-  assert.ok(folded.text.includes(`${Buffer.byteLength(long, 'utf8')} bytes omitted`));
+  assert.ok(folded.text.includes(`${Buffer.byteLength(oversized, 'utf8')} bytes omitted`));
   assert.ok(!folded.text.includes('é'.repeat(5000)));
   assert.ok(!folded.text.includes('\uFFFD'));
   assert.ok(Buffer.byteLength(folded.text, 'utf8') <= 8800);

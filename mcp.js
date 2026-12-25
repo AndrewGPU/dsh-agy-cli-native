@@ -343,7 +343,8 @@ async function modelContent(result, ctx, signal, goalTag) {
     signal.throwIfAborted();
     let item;
     if (part?.type === 'text' && typeof part.text === 'string') {
-      const value = foldToolText(cleanToolText(part.text));
+      const cleaned = cleanToolText(part.text);
+      const value = Buffer.byteLength(cleaned, 'utf8') > remaining ? foldToolText(cleaned) : cleaned;
       if (failed && !value) continue;
       if (value.length > remaining) return failure('The host tool result exceeds the bridge limit.');
       item = { type: 'text', text: value };
