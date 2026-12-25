@@ -59,10 +59,25 @@ test('model catalog probes time out independently and skip only that model', asy
     ['fake-reject', undefined],
     ['fake-pro', ['careful', 'deep']],
   ]);
+  assert.equal(catalog.incomplete, true);
   const probes = rpc.calls.filter(call => call.method === 'session/set_config_option');
   assert.deepEqual(probes.map(call => call.params.value), ['fake-timeout', 'fake-reject', 'fake-pro']);
   assert.ok(rpc.calls.every(call => call.timeoutMs === undefined));
   assert.equal(rpc.closed, false);
+});
+
+test('RPC refusals and successful probes do not mark the catalog incomplete', async () => {
+  const rejecting = fakeRpc(() => {
+    throw Object.assign(new Error('not selectable'), { code: 'RPC_REJECTED', rpcCode: -32000 });
+  });
+  const rejected = await (await openSession(rejecting, { cwd: '/tmp' }))
+    .discoverCatalog(new AbortController().signal, { probeTimeoutMs: 25 });
+  assert.notEqual(rejected.incomplete, true);
+
+  const succeeding = fakeRpc(params => ({ configOptions: configFor(params.value) }));
+  const succeeded = await (await openSession(succeeding, { cwd: '/tmp' }))
+    .discoverCatalog(new AbortController().signal, { probeTimeoutMs: 25 });
+  assert.notEqual(succeeded.incomplete, true);
 });
 
 test('an unsupported setter still stops further catalog probes', async () => {

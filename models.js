@@ -168,6 +168,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     if (initialReasoning) initial.reasoning = initialReasoning;
     const catalog = { models, acpDeclared: { ...acpDeclared }, ...(agentInfo && { agentInfo }) };
     if (option?.type !== 'select') return catalog;
+    let incomplete = false;
 
     for (const row of models) {
       signal?.throwIfAborted();
@@ -191,7 +192,10 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
         }
         // Only this probe's own timeout skips the model. A caller abort or a
         // transport failure remains fatal.
-        if (probeTimeout.aborted && !signal?.aborted) continue;
+        if (probeTimeout.aborted && !signal?.aborted) {
+          incomplete = true;
+          continue;
+        }
         throw err;
       }
       signal?.throwIfAborted();
@@ -201,7 +205,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       const metadata = reasoning(reply);
       if (metadata) row.reasoning = metadata;
     }
-    return catalog;
+    return incomplete ? { ...catalog, incomplete: true } : catalog;
   }
 
   let activeModel = configModel(session)?.currentValue ?? session.models?.currentModelId;

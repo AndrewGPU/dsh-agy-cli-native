@@ -1405,6 +1405,30 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
       } else if (text === 'quotaprose') {
         chunk('message', 'Quota exceeded\\n\\nThen I explained the result.');
         respond({ stopReason: 'end_turn' });
+      } else if (text === 'code429') {
+        chunk('message', '⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'executor') {
+        chunk('message', '⚠️ AGENT EXECUTOR ERROR: process exited unexpectedly');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'construct') {
+        chunk('message', 'Failed to construct executor: missing workspace');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'verify') {
+        chunk('message', '⚠️ Verification Required.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'individual') {
+        chunk('message', '⚠ Individual quota reached. Please upgrade your subscription to continue.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'multilinequota') {
+        chunk('message', 'The quota check ran twice.\\nThen I used another tool.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'executorprose') {
+        chunk('message', 'The executor failed to construct executor: then I used another tool.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'quotaplain') {
+        chunk('message', 'The daily quota reached its limit for one tool, so I switched tools and finished.');
+        respond({ stopReason: 'end_turn' });
       } else if (text === 'refusal') {
         chunk('message', '⚠️ API error: RESOURCE_EXHAUSTED');
         respond({ stopReason: 'refusal' });
@@ -1413,7 +1437,9 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
   `, async ({ stream }) => {
     const expected = { code: 'AGY_UPSTREAM_ERROR',
       message: 'Antigravity CLI returned an upstream error notice instead of a reply.' };
-    for (const text of ['warning', 'quota', 'many']) await assert.rejects(collect(stream(text)), expected);
+    for (const text of ['warning', 'quota', 'many', 'code429', 'executor', 'construct', 'verify', 'individual']) {
+      await assert.rejects(collect(stream(text)), expected);
+    }
     const normal = await collect(stream('normal'));
     assert.equal(normal.find(event => event.type === 'text-delta').text,
       'The server returned 429 Too Many Requests; back off and retry.');
@@ -1422,6 +1448,9 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
       ['api404', 'API error: the host returned 404, so I corrected the path and finished the edit.'],
       ['429prose', '429: the host rejected one call, so I used the documented fallback and finished.'],
       ['quotaprose', 'Quota exceeded\n\nThen I explained the result.'],
+      ['multilinequota', 'The quota check ran twice.\nThen I used another tool.'],
+      ['executorprose', 'The executor failed to construct executor: then I used another tool.'],
+      ['quotaplain', 'The daily quota reached its limit for one tool, so I switched tools and finished.'],
     ]) {
       const result = await collect(stream(key));
       assert.equal(result.find(event => event.type === 'text-delta').text, reply);

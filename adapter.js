@@ -148,10 +148,15 @@ function isUpstreamErrorNotice(text) {
   const token = `(?:${code}|${reason})`;
   const list = `${token}(?:[\\s,;:：()\\[\\]-]+${token})*`;
   const paren = '(?:\\s*\\(\\s*429\\s*\\))?';
+  const warning = '(?:⚠\\uFE0F?\\s*)?';
   return new RegExp(`^(?:⚠\\uFE0F?\\s*)?API\\s+error\\s*[:：-]\\s*${list}${paren}\\s*[.!]?$`, 'i').test(value)
     || new RegExp(`^${code}(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
     || new RegExp(`^(?:Error\\s*[:：]?\\s*)?(?:HTTP\\s+|status\\s+)?429(?:\\s+Too\\s+Many\\s+Requests)?(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
-    || new RegExp(`^(?:Error\\s*[:：]?\\s*)?(?:Too\\s+Many\\s+Requests|Quota(?:\\s+exceeded)?|Rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded)(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value);
+    || new RegExp(`^(?:Error\\s*[:：]?\\s*)?(?:Too\\s+Many\\s+Requests|Quota(?:\\s+exceeded)?|Rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded)(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
+    || new RegExp(`^${warning}[A-Z][A-Z0-9_]*\\s*\\(code \\d{3}\\):\\s*\\S.*$`).test(value)
+    || new RegExp(`^${warning}(?:agent executor error|failed to construct executor)\\s*:\\s*\\S.*$`, 'i').test(value)
+    || new RegExp(`^${warning}Verification Required\\.?$`).test(value)
+    || new RegExp(`^${warning}Individual quota reached\\. Please upgrade your subscription[^\\r\\n]{0,200}$`).test(value);
 }
 
 function finishReason(stop) {
@@ -450,7 +455,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   }
 
   async function readCatalog({ backend, catalogTtlMs }, signal, refresh = false) {
-    if (!refresh && cache && Date.now() - cache.loadedAt < catalogTtlMs) return cache.catalog;
+    const cachedTtlMs = cache?.incomplete ? Math.min(30_000, catalogTtlMs) : catalogTtlMs;
+    if (!refresh && cache && Date.now() - cache.loadedAt < cachedTtlMs) return cache.catalog;
     if (!loading) {
       if (!refresh && catalogTtlMs > 0 && catalogFailure &&
           Date.now() - catalogFailure.at < Math.min(CATALOG_FAILURE_TTL_MS, catalogTtlMs)) {
@@ -461,11 +467,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       loading = record;
       record.promise = discover(backend, record).then(catalog => {
         checkBackend(backend, record.controller.signal);
+        const incomplete = catalog?.incomplete === true;
+        if (catalog && typeof catalog === 'object') delete catalog.incomplete;
         // An empty discovery is not published and is not retried. A previous
         // catalog, including its original expiry, stays in place.
         if (!Array.isArray(catalog?.models) || catalog.models.length === 0) throw failure('AGY_EMPTY_CATALOG');
         if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0) {
-          cache = { catalog, loadedAt: Date.now() };
+          cache = { catalog, loadedAt: Date.now(), ...(incomplete && { incomplete: true }) };
         }
         return catalog;
       }).catch(error => {
