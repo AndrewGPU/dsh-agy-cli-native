@@ -48,6 +48,8 @@ const ERRORS = Object.freeze({
   AGY_POOL_BUSY: 'All Antigravity CLI process slots are in use.',
   AGY_OUTPUT_LIMIT: 'Antigravity CLI response exceeded the streaming output limit.',
   AGY_EMPTY_RESPONSE: 'Antigravity CLI ended the turn without a visible reply.',
+  AGY_UPSTREAM_ERROR: 'Antigravity CLI returned an upstream error notice instead of a reply.',
+  AGY_PROMPT_TOO_LARGE: 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.',
   AGY_EXECUTED_TURN_TRUNCATED: 'Antigravity CLI truncated this turn after a host tool had already run, so the turn is not replayed.',
   AGY_TURN_LIMIT: 'Antigravity CLI reached its turn request limit.',
   AGY_CLEANUP: 'Antigravity CLI temporary session could not be cleaned up.',
@@ -135,6 +137,21 @@ function outputLimitLowered(session, options) {
     // A missing or throwing header is an old host, not a failed request.
     return false;
   }
+}
+
+// Only a whole end-turn notice counts; ordinary prose mentioning 429 does not.
+function isUpstreamErrorNotice(text) {
+  const value = text.trim();
+  if (!value || value.length > 2048 || /[\r\n]/.test(value)) return false;
+  const code = '(?:RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|QUOTA_EXCEEDED)';
+  const reason = '(?:quota(?:\\s+exceeded)?|rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded|(?:too\\s+)?many\\s+requests|resource[\\s_-]*exhausted|http\\s+429|status\\s+429|429(?:\\s+too\\s+many\\s+requests)?)';
+  const token = `(?:${code}|${reason})`;
+  const list = `${token}(?:[\\s,;:：()\\[\\]-]+${token})*`;
+  const paren = '(?:\\s*\\(\\s*429\\s*\\))?';
+  return new RegExp(`^(?:⚠\\uFE0F?\\s*)?API\\s+error\\s*[:：-]\\s*${list}${paren}\\s*[.!]?$`, 'i').test(value)
+    || new RegExp(`^${code}(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
+    || new RegExp(`^(?:Error\\s*[:：]?\\s*)?(?:HTTP\\s+|status\\s+)?429(?:\\s+Too\\s+Many\\s+Requests)?(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
+    || new RegExp(`^(?:Error\\s*[:：]?\\s*)?(?:Too\\s+Many\\s+Requests|Quota(?:\\s+exceeded)?|Rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded)(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value);
 }
 
 function finishReason(stop) {
@@ -657,7 +674,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const { sessionId, capabilities } = entry.session;
       const prompt = await waitFor(buildPrompt(messages.slice(skip), {
         attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
-        omitSupersededRuntimeContext: key !== undefined && skip === 0,
+        omitSupersededRuntimeContext: key !== undefined && skip === 0, outboundBudget: true,
       }), scoped);
       checkLive(scoped);
       if (!prompt.length) throw failure('AGY_INVALID_REQUEST');
@@ -754,6 +771,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const reason = finishReason(response?.stopReason);
       // Preserve closed blocks and confirmed usage, but never commit an empty turn.
       if (response?.stopReason === 'end_turn' && !visible.some(text => text.trim())) throw failure('AGY_EMPTY_RESPONSE');
+      if (response?.stopReason === 'end_turn' && isUpstreamErrorNotice(visible.join(''))) throw failure('AGY_UPSTREAM_ERROR');
       // A lowered ceiling plus a tool that already ran must not finish as
       // max-tokens: the host would resend the turn and execute it again.
       if (lowered && entry.bridge?.executed === true && response?.stopReason === 'max_tokens') {

@@ -702,3 +702,39 @@ test('MCP forwards only terminal update_goal successes alongside unrelated repea
   assert.deepEqual(await call('allowed', 'complete', [complete]), ['goal output']);
   assert.deepEqual(await call('update_goal', 'complete', [complete], true), ['goal failed']);
 });
+
+test('MCP strips terminal control noise, folds oversized tool text, and leaves short text unchanged', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  let content = [];
+  f.tools.execute = async ({ calls }) => ({
+    results: [{ callId: calls[0].id, result: { isError: false, content } }],
+  });
+  const run = async parts => {
+    content = parts;
+    f.authorize();
+    const reply = await f.call();
+    assert.equal(reply.isError, undefined);
+    return reply.content;
+  };
+  assert.deepEqual(await run([{ type: 'text', text: 'plain output' }]),
+    [{ type: 'text', text: 'plain output' }]);
+  for (const kept of ['before\u001b]still-after', 'before\u009dstill-after', 'before\u001bPstill-after']) {
+    assert.deepEqual(await run([{ type: 'text', text: kept }]), [{ type: 'text', text: kept }]);
+  }
+  assert.deepEqual(await run([{ type: 'text', text: 'before\u001bPpayload\u001b\\after' }]),
+    [{ type: 'text', text: 'beforeafter' }]);
+  assert.deepEqual(await run([{ type: 'text',
+    text: '\u001b(B\u001bc\u001b[31mred\u001b[0m\u001b]8;;https://example.invalid\u0007link\u001b]8;;\u0007\n10%\r50%\r100%\r\n' }]),
+  [{ type: 'text', text: 'redlink\n100%\n' }]);
+  const long = 'START-' + 'é'.repeat(5000) + 'END';
+  const [folded] = await run([{ type: 'text', text: long }]);
+  assert.equal(folded.type, 'text');
+  assert.ok(folded.text.startsWith('START-'));
+  assert.ok(folded.text.endsWith('END'));
+  assert.ok(folded.text.includes(`${Buffer.byteLength(long, 'utf8')} bytes omitted`));
+  assert.ok(!folded.text.includes('é'.repeat(5000)));
+  assert.ok(!folded.text.includes('\uFFFD'));
+  assert.ok(Buffer.byteLength(folded.text, 'utf8') <= 8800);
+});

@@ -271,6 +271,50 @@ function acpArguments(update, tool) {
   return result;
 }
 
+const TOOL_TEXT_FOLD_BYTES = 8800;
+const ANSI_SEQUENCE = /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B\u009C]*(?:\u0007|\u001B\\|\u009C)|[PX^_][^\u001B\u009C]*(?:\u001B\\|\u009C)|(?![\[\]PX^_\\])[ -/]*[0-~])|\u009B[0-?]*[ -/]*[@-~]|\u009D[^\u0007\u009C]*(?:\u0007|\u009C|\u001B\\)|[\u0090\u0098\u009E\u009F][^\u001B\u009C]*(?:\u001B\\|\u009C)/g;
+
+function toolTextHead(value, maxBytes) {
+  if (maxBytes <= 0) return '';
+  const buffer = Buffer.from(value, 'utf8');
+  if (buffer.length <= maxBytes) return value;
+  let end = maxBytes;
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;
+  return buffer.subarray(0, end).toString('utf8');
+}
+
+function toolTextTail(value, maxBytes) {
+  if (maxBytes <= 0) return '';
+  const buffer = Buffer.from(value, 'utf8');
+  if (buffer.length <= maxBytes) return value;
+  let start = buffer.length - maxBytes;
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start++;
+  return buffer.subarray(start).toString('utf8');
+}
+
+// Strip terminal control output and carriage-return redraws from tool text only.
+function cleanToolText(value) {
+  if (!/[\u001B\u009B\r]/.test(value)) return value;
+  const stripped = value.replace(ANSI_SEQUENCE, '');
+  if (!stripped.includes('\r')) return stripped;
+  return stripped.split('\n').map(line => {
+    if (!line.includes('\r')) return line;
+    const trimmed = line.replace(/\r+$/, '');
+    if (!trimmed.includes('\r')) return trimmed;
+    return trimmed.slice(trimmed.lastIndexOf('\r') + 1);
+  }).join('\n');
+}
+
+// Keep half of the remaining budget at each end, with the marker inside it.
+function foldToolText(value) {
+  const total = Buffer.byteLength(value, 'utf8');
+  if (total <= TOOL_TEXT_FOLD_BYTES) return value;
+  const marker = `\n[... ${total} bytes omitted ...]\n`;
+  const available = Math.max(0, TOOL_TEXT_FOLD_BYTES - Buffer.byteLength(marker, 'utf8'));
+  const headBudget = Math.ceil(available / 2);
+  return toolTextHead(value, headBudget) + marker + toolTextTail(value, available - headBudget);
+}
+
 function error(code, message) { return { error: { code, message } }; }
 function failure(text = 'The host tool failed or was denied.') {
   return { isError: true, content: [{ type: 'text', text }] };
@@ -299,9 +343,10 @@ async function modelContent(result, ctx, signal, goalTag) {
     signal.throwIfAborted();
     let item;
     if (part?.type === 'text' && typeof part.text === 'string') {
-      if (failed && !part.text) continue;
-      if (part.text.length > remaining) return failure('The host tool result exceeds the bridge limit.');
-      item = { type: 'text', text: part.text };
+      const value = foldToolText(cleanToolText(part.text));
+      if (failed && !value) continue;
+      if (value.length > remaining) return failure('The host tool result exceeds the bridge limit.');
+      item = { type: 'text', text: value };
     } else if (!failed && part?.type === 'image') {
       const maxImageBytes = Math.min(IMAGE_LIMIT, Math.floor(Math.max(0, remaining - 128) / 4) * 3);
       if (part.offloaded !== true && ++images <= MAX_RESULT_IMAGES && maxImageBytes > 0) {

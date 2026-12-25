@@ -462,3 +462,78 @@ test('host context tail keeps the adjacent user current without reviving older a
     assert.deepEqual(reads, blocker.content.some(block => block === other) ? [other.attachment.attachmentId] : []);
   }
 });
+
+test('folds long historical tool results on UTF-8 boundaries and preserves the latest user message', async () => {
+  const body = 'HEAD-' + '中'.repeat(1000) + 'MIDDLE_SENTINEL' + '文'.repeat(1000) + '-TAIL';
+  const toolResult = { role: 'tool', toolCallId: 'call-1', content: [text(body)] };
+  const messages = [
+    user(text('old request')),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'lookup', arguments: '{}' }] },
+    toolResult,
+    user(text('current request that must remain complete')),
+  ];
+  const before = structuredClone(messages);
+  const prompt = await buildPrompt(messages, { outboundBudget: true });
+  const replay = prompt.map(block => block.text).join('');
+  assert.ok(replay.includes('HEAD-'));
+  assert.ok(replay.includes('-TAIL'));
+  assert.ok(replay.includes(`${Buffer.byteLength('\n\n[Historical tool result "call-1"; context only]\n' + body, 'utf8')} bytes omitted`));
+  assert.ok(!replay.includes('MIDDLE_SENTINEL'));
+  assert.ok(!replay.includes('\uFFFD'));
+  assert.ok(prompt.at(-1).text.endsWith('current request that must remain complete'));
+  assert.deepEqual(messages, before);
+});
+
+test('rejects an oversized latest user message instead of truncating it', async () => {
+  const huge = 'x'.repeat(200 * 1024);
+  await assert.rejects(buildPrompt([user(text(huge))], { outboundBudget: true }), error => {
+    assert.equal(error.code, 'AGY_PROMPT_TOO_LARGE');
+    assert.equal(error.message, 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.');
+    assert.ok(!error.message.includes(huge));
+    return true;
+  });
+});
+
+test('leaves prompt blocks byte-identical when already within budget', async () => {
+  const messages = [user(text('hello')), { role: 'assistant', content: [text('world')] }, user(text('next'))];
+  const prompt = await buildPrompt(messages, { outboundBudget: true });
+  assert.equal(JSON.stringify(prompt), JSON.stringify([
+    text('[Past user]\nhello'),
+    text('\n\n[Past assistant]\nworld'),
+    text('\n\n[Current user]\nnext'),
+  ]));
+});
+
+test('drops the oldest whole history messages when the outbound budget is exceeded', async () => {
+  const old = 'a'.repeat(90 * 1024);
+  const prompt = await buildPrompt([
+    user(text(`old ${old}`)),
+    { role: 'assistant', content: [text(`reply ${'b'.repeat(90 * 1024)}`)] },
+    user(text('latest must stay')),
+  ], { outboundBudget: true });
+  const replay = prompt.map(block => block.text).join('');
+  assert.ok(replay.includes('latest must stay'));
+  assert.ok(replay.includes('[Earlier history omitted to fit the Antigravity CLI prompt budget.]'));
+  assert.ok(!replay.includes(old));
+  assert.ok(Buffer.byteLength(JSON.stringify(prompt), 'utf8') + 512 <= 160 * 1024);
+});
+
+test('protects the last real user message when the history ends with a tool result', async () => {
+  const toolCall = { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'lookup', arguments: '{}' }] };
+  const body = 'USER-BODY-' + '中'.repeat(30_000) + '-USER-END';
+  const kept = await buildPrompt([
+    user(text(body)),
+    toolCall,
+    { role: 'tool', toolCallId: 'call-1', content: [text('result ' + 'r'.repeat(50_000))] },
+  ], { outboundBudget: true });
+  const replay = kept.map(block => block.text).join('');
+  assert.ok(replay.includes('USER-BODY-'));
+  assert.ok(replay.includes('-USER-END'));
+
+  const huge = 'x'.repeat(180 * 1024);
+  await assert.rejects(buildPrompt([
+    user(text(huge)),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call-2', name: 'lookup', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'call-2', content: [text('result')] },
+  ], { outboundBudget: true }), { code: 'AGY_PROMPT_TOO_LARGE' });
+});

@@ -1379,3 +1379,55 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
     }, host.ctx, { trace: true, maxProcesses: 1 });
   });
 }
+
+test('rejects a whole upstream error notice on end_turn but keeps normal replies mentioning 429', fakeCliTest, async () => {
+  await withPeer(`
+    if (method === 'session/prompt') {
+      const text = params.prompt.at(-1).text;
+      if (text === 'warning') {
+        chunk('message', '⚠️ API error: RESOURCE_EXHAUSTED (429)');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'quota') {
+        chunk('message', 'RESOURCE_EXHAUSTED: quota exceeded');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'many') {
+        chunk('message', '429 Too Many Requests');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'normal') {
+        chunk('message', 'The server returned 429 Too Many Requests; back off and retry.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'api404') {
+        chunk('message', 'API error: the host returned 404, so I corrected the path and finished the edit.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === '429prose') {
+        chunk('message', '429: the host rejected one call, so I used the documented fallback and finished.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'quotaprose') {
+        chunk('message', 'Quota exceeded\\n\\nThen I explained the result.');
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'refusal') {
+        chunk('message', '⚠️ API error: RESOURCE_EXHAUSTED');
+        respond({ stopReason: 'refusal' });
+      }
+    }
+  `, async ({ stream }) => {
+    const expected = { code: 'AGY_UPSTREAM_ERROR',
+      message: 'Antigravity CLI returned an upstream error notice instead of a reply.' };
+    for (const text of ['warning', 'quota', 'many']) await assert.rejects(collect(stream(text)), expected);
+    const normal = await collect(stream('normal'));
+    assert.equal(normal.find(event => event.type === 'text-delta').text,
+      'The server returned 429 Too Many Requests; back off and retry.');
+    assert.deepEqual(normal.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    for (const [key, reply] of [
+      ['api404', 'API error: the host returned 404, so I corrected the path and finished the edit.'],
+      ['429prose', '429: the host rejected one call, so I used the documented fallback and finished.'],
+      ['quotaprose', 'Quota exceeded\n\nThen I explained the result.'],
+    ]) {
+      const result = await collect(stream(key));
+      assert.equal(result.find(event => event.type === 'text-delta').text, reply);
+      assert.deepEqual(result.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    }
+    const refusal = await collect(stream('refusal'));
+    assert.deepEqual(refusal.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  }, {}, { trace: true });
+});

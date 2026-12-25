@@ -155,7 +155,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
 
   // Use only in a disposable catalog session: this changes its model, never
   // its effort, and does not send a prompt. Never reuse another model's options.
-  async function discoverCatalog(signal) {
+  async function discoverCatalog(signal, { probeTimeoutMs = 6000 } = {}) {
     signal?.throwIfAborted();
     const option = configModel(session);
     const current = option ? option.currentValue : session.models?.currentModelId;
@@ -173,15 +173,26 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       signal?.throwIfAborted();
       if (row === initial) continue;
       let reply;
+      // Cancel only this probe, never the shared ACP transport.
+      const probeTimeout = AbortSignal.timeout(probeTimeoutMs);
+      const probeSignal = signal ? AbortSignal.any([signal, probeTimeout]) : probeTimeout;
       try {
-        reply = await rpc.request('session/set_config_option', { sessionId, configId: option.id, value: row.id }, { signal });
+        reply = await rpc.request('session/set_config_option', { sessionId, configId: option.id, value: row.id },
+          { signal: probeSignal });
       } catch (err) {
         signal?.throwIfAborted();
+        if (rpc.closed) throw err;
         // A refusal is local to this model, except that an unsupported setter
         // means there is no way to read further peers. Transport/abort is fatal.
-        if (err?.code !== 'RPC_REJECTED' || err.rpcCode === -32800 || rpc.closed) throw err;
-        if (err.rpcCode === -32601) break;
-        continue;
+        if (err?.code === 'RPC_REJECTED') {
+          if (err.rpcCode === -32800) throw err;
+          if (err.rpcCode === -32601) break;
+          continue;
+        }
+        // Only this probe's own timeout skips the model. A caller abort or a
+        // transport failure remains fatal.
+        if (probeTimeout.aborted && !signal?.aborted) continue;
+        throw err;
       }
       signal?.throwIfAborted();
       // The matching RPC response owns this config snapshot. Uncorrelated

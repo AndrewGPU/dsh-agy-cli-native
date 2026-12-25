@@ -103,6 +103,91 @@ function normalizeAssistantContent(role, content) {
   return normalized;
 }
 
+const PROMPT_PLAIN_LIMIT = 160 * 1024;
+const PROMPT_TOOL_LIMIT = 120 * 1024;
+const PROMPT_ENVELOPE_BYTES = 512;
+const TOOL_RESULT_FOLD_BYTES = 2048;
+const TOOL_RESULT_HARD_BYTES = 32 * 1024;
+const HISTORY_OMITTED = '[Earlier history omitted to fit the Antigravity CLI prompt budget.]';
+const PROMPT_TOO_LARGE_MESSAGE = 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.';
+
+function utf8Head(value, maxBytes) {
+  if (maxBytes <= 0) return '';
+  const buffer = Buffer.from(value, 'utf8');
+  if (buffer.length <= maxBytes) return value;
+  let end = maxBytes;
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;
+  return buffer.subarray(0, end).toString('utf8');
+}
+
+function utf8Tail(value, maxBytes) {
+  if (maxBytes <= 0) return '';
+  const buffer = Buffer.from(value, 'utf8');
+  if (buffer.length <= maxBytes) return value;
+  let start = buffer.length - maxBytes;
+  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start++;
+  return buffer.subarray(start).toString('utf8');
+}
+
+// Fold in the middle, accounting for the marker inside the byte budget.
+function foldText(value, maxBytes) {
+  const total = Buffer.byteLength(value, 'utf8');
+  if (total <= maxBytes) return value;
+  const marker = `\n[... ${total} bytes omitted ...]\n`;
+  const available = Math.max(0, maxBytes - Buffer.byteLength(marker, 'utf8'));
+  const headBudget = Math.ceil(available / 2);
+  return utf8Head(value, headBudget) + marker + utf8Tail(value, available - headBudget);
+}
+
+function promptTooLarge() {
+  return Object.assign(new Error(PROMPT_TOO_LARGE_MESSAGE), { code: 'AGY_PROMPT_TOO_LARGE' });
+}
+
+// Budget the already-rendered ACP blocks, never the caller's DSH message input.
+function budgetPrompt(prompt, groups) {
+  if (!groups.length) return prompt;
+  const hasTools = prompt.some(block => block?.type === 'text' && typeof block.text === 'string'
+    && /\[Historical tool (?:call|result) /.test(block.text));
+  const limit = hasTools ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
+  const fits = blocks => Buffer.byteLength(JSON.stringify(blocks), 'utf8') + PROMPT_ENVELOPE_BYTES <= limit;
+  const items = groups.map(group => ({ ...group, blocks: group.blocks.slice(), dropped: false }));
+  for (const group of items) {
+    if (group.role !== 'tool' || group.protected) continue;
+    if (!group.blocks.every(block => block?.type === 'text' && typeof block.text === 'string')) continue;
+    const joined = group.blocks.map(block => block.text).join('');
+    const bytes = Buffer.byteLength(joined, 'utf8');
+    if (bytes <= TOOL_RESULT_FOLD_BYTES) continue;
+    let folded = foldText(joined, TOOL_RESULT_FOLD_BYTES);
+    if (Buffer.byteLength(folded, 'utf8') > TOOL_RESULT_HARD_BYTES) folded = foldText(folded, TOOL_RESULT_HARD_BYTES);
+    group.blocks = [{ type: 'text', text: folded }];
+  }
+  const render = () => {
+    const rendered = [];
+    let omittedRun = false;
+    for (const group of items) {
+      if (group.dropped) {
+        if (!omittedRun) rendered.push({ type: 'text', text: HISTORY_OMITTED });
+        omittedRun = true;
+        continue;
+      }
+      omittedRun = false;
+      rendered.push(...group.blocks);
+    }
+    return rendered;
+  };
+  let rendered = render();
+  if (fits(rendered)) return rendered;
+  for (const group of items) {
+    if (group.protected) continue;
+    group.dropped = true;
+    rendered = render();
+    if (!fits(rendered)) continue;
+    // Never return a placeholder that silently dropped the whole request.
+    if (rendered.some(block => !(block?.type === 'text' && block.text === HISTORY_OMITTED))) return rendered;
+  }
+  throw promptTooLarge();
+}
+
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
 const markedSource = value => typeof value === 'string' && value.trim() !== '';
 
@@ -163,15 +248,18 @@ function toolUpdateNames(role, blocks, start) {
 
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, {
-  attachments, capabilities, signal, omitSupersededRuntimeContext = false,
+  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false,
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
+  const protectedUser = current >= 0 ? current
+    : messages.findLastIndex(message => message?.role === 'user' && !isHostContext(message));
   const plain = messages.length === 1 && current === 0;
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
   const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT } };
   const prompt = [];
+  const groups = [];
   let leading = true;
   signal?.throwIfAborted();
   for (const [index, message] of messages.entries()) {
@@ -234,6 +322,7 @@ export async function buildPrompt(messages, {
           throw new TypeError('Unsupported DSH content block.');
       }
     }
+    const start = prompt.length;
     if (parts.length || label) {
       const prefix = (prompt.length ? '\n\n' : '') + (role === 'assistant' ? '[Past assistant]\n' : label);
       if (prefix) {
@@ -242,8 +331,14 @@ export async function buildPrompt(messages, {
       }
       prompt.push(...parts);
     }
+    if (outboundBudget && prompt.length > start) {
+      groups.push({
+        role, blocks: prompt.slice(start),
+        protected: role === 'system' || role === 'developer' || (role === 'user' && index === protectedUser && !isHostContext(message)),
+      });
+    }
   }
-  return prompt;
+  return outboundBudget ? budgetPrompt(prompt, groups) : prompt;
 }
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
