@@ -1,6 +1,6 @@
 {
   "name": "dsh-agy-cli-native",
-  "version": "0.3.16",
+  "version": "0.3.17",
   "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" },
   "description": "Native DeepSeek Harness model provider backed by the local Antigravity CLI",
   "author": { "name": "andrew", "email": "freegpu1@gmail.com" },
@@ -29,10 +29,10 @@
     "LICENSE"
   ],
   "scripts": { "test": "node --test" },
-  "engines": { "dsh": ">=0.3.0-rc.4 <0.4.0-0 || 0.4.0-alpha.1" },
+  "engines": { "dsh": ">=0.3.0-rc.4 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2" },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.4 <0.4.0-0 || 0.4.0-alpha.1",
-    "@deepseek-ai/schemastery": "~3.20.0 || 3.20.2-alpha.3"
+    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.4 <0.4.0-0 || 0.4.0-alpha.1 || 0.4.0-alpha.2",
+    "@deepseek-ai/schemastery": "~3.20.0 || 3.20.2-alpha.3 || 3.20.2-alpha.4"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-llm": { "optional": true },
