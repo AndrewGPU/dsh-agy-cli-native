@@ -305,6 +305,9 @@ function cleanToolText(value) {
   }).join('\n');
 }
 
+// Only these exact host tools return terminal output.
+const TERMINAL_TOOL_NAMES = new Set(['bash', 'pwsh', 'terminal_open', 'terminal_send', 'terminal_read']);
+
 // Keep half of the remaining budget at each end, with the marker inside it.
 function foldToolText(value) {
   const total = Buffer.byteLength(value, 'utf8');
@@ -331,7 +334,7 @@ function noticeText(message, goalTag) {
       !part.text.endsWith(`</${goalTag}>`))) return;
   return part.text;
 }
-async function modelContent(result, ctx, signal, goalTag) {
+async function modelContent(result, ctx, signal, goalTag, toolName) {
   // This is the authoritative ToolExecutionResult, not ToolResultMessage
   // (the latter has an optional error flag in history).
   if (typeof result?.isError !== 'boolean' || !Array.isArray(result.content)) return failure();
@@ -343,8 +346,8 @@ async function modelContent(result, ctx, signal, goalTag) {
     signal.throwIfAborted();
     let item;
     if (part?.type === 'text' && typeof part.text === 'string') {
-      const cleaned = cleanToolText(part.text);
-      const value = Buffer.byteLength(cleaned, 'utf8') > remaining ? foldToolText(cleaned) : cleaned;
+      const text = TERMINAL_TOOL_NAMES.has(toolName) ? cleanToolText(part.text) : part.text;
+      const value = Buffer.byteLength(text, 'utf8') > remaining ? foldToolText(text) : text;
       if (failed && !value) continue;
       if (value.length > remaining) return failure('The host tool result exceeds the bridge limit.');
       item = { type: 'text', text: value };
@@ -695,7 +698,7 @@ export async function createBridge(ctx, toolContext) {
         args.action === 'complete' ? 'goal_complete' :
         args.action === 'blocked' ? 'goal_blocked' : undefined;
       const result = await modelContent(batch?.results?.find(item => item.callId === id)?.result,
-        ctx, signal, goalTag);
+        ctx, signal, goalTag, tool.name);
       return { result: active() ? result : failure('The host request ended.') };
     } finally {
       if (typeof release === 'function') release();

@@ -149,7 +149,9 @@ function isUpstreamErrorNotice(text) {
   const list = `${token}(?:[\\s,;:：()\\[\\]-]+${token})*`;
   const paren = '(?:\\s*\\(\\s*429\\s*\\))?';
   const warning = '(?:⚠\\uFE0F?\\s*)?';
+  const attemptNotice = /^⚠\uFE0F?\s*API error \(attempt [1-9]\d*\):\s*(?:RESOURCE_EXHAUSTED \(code 429\): Resource has been exhausted(?: \(e\.g\. check quota\)\.|\.\.\.|\.)|UNAUTHENTICATED \(code 401\): Token expired\.)$/i;
   return new RegExp(`^(?:⚠\\uFE0F?\\s*)?API\\s+error\\s*[:：-]\\s*${list}${paren}\\s*[.!]?$`, 'i').test(value)
+    || attemptNotice.test(value)
     || new RegExp(`^${code}(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
     || new RegExp(`^(?:Error\\s*[:：]?\\s*)?(?:HTTP\\s+|status\\s+)?429(?:\\s+Too\\s+Many\\s+Requests)?(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
     || new RegExp(`^(?:Error\\s*[:：]?\\s*)?(?:Too\\s+Many\\s+Requests|Quota(?:\\s+exceeded)?|Rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded)(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
@@ -179,7 +181,6 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   let catalogFailure;
   let loading;
   let disposed;
-  const contextWindows = new Map();
   let warm; // At most one unbound, uninitialized CLI; never a session or bridge.
 
   function checkLive(signal) {
@@ -197,7 +198,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         !Number.isSafeInteger(maxProcesses) || maxProcesses < 1) throw failure('AGY_INVALID_REQUEST');
     const previous = currentConfig;
     const changed = previous?.backend.binary !== binary;
-    const backend = changed ? { binary } : previous.backend;
+    const backend = changed ? { binary, contextWindows: new Map() } : previous.backend;
     currentConfig = { backend, idleTimeoutMs, catalogTtlMs, maxProcesses: Math.min(MAX_PROCESSES, maxProcesses) };
     if (changed) {
       invalidateCatalog();
@@ -504,23 +505,23 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     checkBackend(config.backend, signal);
     const known = models.find(row => row.id === model);
     if (!known) throw failure('AGY_MODEL_NOT_FOUND');
-    return { config, model: withContextWindow(structuredClone(known)) };
+    return { config, model: withContextWindow(config.backend, structuredClone(known)) };
   }
 
-  function withContextWindow(model) {
-    const contextWindow = contextWindows.get(model.id);
+  function withContextWindow(backend, model) {
+    const contextWindow = backend.contextWindows.get(model.id);
     if (contextWindow === undefined) return model;
     return { ...model, context: { ...model.context, contextWindow } };
   }
 
-  // Copy the two source strings when present. Whether they name host context is decided in messages.js.
+  // Copy these source fields when present. Whether a missing form still names host context is decided in messages.js.
   function projectedSource(message) {
     if (message.role !== 'user') return;
     const source = message.source;
     if (!source || typeof source !== 'object' || Array.isArray(source)) return;
     const { kind, form } = source;
-    if (typeof kind !== 'string' || typeof form !== 'string') return;
-    return { kind, form };
+    if (typeof kind !== 'string' || (form !== undefined && typeof form !== 'string')) return;
+    return form === undefined ? { kind } : { kind, form };
   }
 
   // Snapshot only fields consumed by prompt construction and history matching.
@@ -548,7 +549,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     const signal = options.signal ? AbortSignal.any([options.signal, consumerSignal]) : consumerSignal;
     const key = options.purpose == null && nonempty(options.sessionId) ? options.sessionId : undefined;
     let entry;
-    let committed = false;
+    let reusable = false;
     let settled = false;
     let terminal;
     let streamError;
@@ -687,10 +688,20 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       }
       ensureRunning(scoped);
       const { sessionId, capabilities } = entry.session;
-      const prompt = await waitFor(buildPrompt(messages.slice(skip), {
-        attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
-        omitSupersededRuntimeContext: key !== undefined && skip === 0, outboundBudget: true,
-      }), scoped);
+      let prompt;
+      try {
+        prompt = await waitFor(buildPrompt(messages.slice(skip), {
+          attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
+          omitSupersededRuntimeContext: key !== undefined && skip === 0, outboundBudget: true,
+          unsent: skip > 0, // Only a strictly verified continuation is an unsent tail.
+        }), scoped);
+      } catch (error) {
+        // The rejected input was never sent. Only a verified continuation whose
+        // live session (and any tool catalog) is still valid may stay reusable.
+        if (error?.code === 'AGY_PROMPT_TOO_LARGE' && skip > 0 && !entry.rpc.closed &&
+            !scoped.aborted && (!entry.bridge || entry.bridge.listed)) reusable = true;
+        throw error;
+      }
       checkLive(scoped);
       if (!prompt.length) throw failure('AGY_INVALID_REQUEST');
       if (entry.bridge) prompt.unshift({ type: 'text', text:
@@ -724,7 +735,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           const { used, size: contextWindow } = update;
           if (Number.isSafeInteger(used) && used >= 0 && Number.isSafeInteger(contextWindow) &&
               contextWindow > 0 && used <= contextWindow) {
-            contextWindows.set(settings.model, contextWindow);
+            backend.contextWindows.set(settings.model, contextWindow);
           }
           return;
         }
@@ -806,7 +817,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           (!entry.bridge || (settled && typeof entry.session.resume === 'function'))) {
         const assistantText = visible.join('');
         entry.previous = preparedHistory ? snapshotPrepared(preparedHistory, assistantText) : snapshot(messages, assistantText);
-        committed = Boolean(entry.previous);
+        reusable = Boolean(entry.previous);
         entry.resumableTools = Boolean(entry.bridge);
         if (entry.resumableTools) {
           entry.agentRef = new WeakRef(context.agent);
@@ -821,7 +832,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       scoped?.removeEventListener('abort', notify);
       try {
         if (entry) {
-          if (committed && !disposed && !signal.aborted && !entry.closing && entry.backend === currentConfig.backend) {
+          if (reusable && !disposed && !signal.aborted && !entry.closing && entry.backend === currentConfig.backend) {
             try {
               unbind(entry);
               await retireBridge(entry);
@@ -864,7 +875,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         const catalog = await readCatalog(config, signal, true);
         checkBackend(config.backend, signal);
         const copy = structuredClone(catalog);
-        copy.models = copy.models.map(withContextWindow);
+        copy.models = copy.models.map(model => withContextWindow(config.backend, model));
         return copy;
       } catch (error) { throw safeFailure(error, signal); }
     }
@@ -874,7 +885,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         const config = configSnapshot();
         const { models } = await readCatalog(config);
         checkBackend(config.backend);
-        return structuredClone(models).map(withContextWindow);
+        return structuredClone(models).map(model => withContextWindow(config.backend, model));
       } catch (error) { throw safeFailure(error); }
     }
     async resolveModel(provider, model, signal) {

@@ -60,8 +60,8 @@ async function fixture(t) {
   const observe = (update, sessionId = 'acp-a') => bridge.observe({ update, sessionId });
   const permission = (toolCall, overrides) => bridge.permission({ sessionId: 'acp-a', toolCall,
     options: [{ optionId: 'yes', kind: 'allow_once' }, { optionId: 'no', kind: 'reject_once' }], ...overrides });
-  function authorize() {
-    const toolCall = makeCall();
+  function authorize(name) {
+    const toolCall = makeCall(name === undefined ? {} : { name: `mcp_${bridge.server.name}_${name}` });
     assert.equal(observe(toolCall), true);
     assert.deepEqual(permission(toolCall), { outcome: { outcome: 'selected', optionId: 'yes' } });
     return toolCall;
@@ -703,30 +703,40 @@ test('MCP forwards only terminal update_goal successes alongside unrelated repea
   assert.deepEqual(await call('update_goal', 'complete', [complete], true), ['goal failed']);
 });
 
-test('MCP strips terminal control noise, keeps tool text within the bridge limit, and leaves short text unchanged', deadline, async t => {
+test('MCP strips terminal noise only for exact host terminal outputs, preserves other text, and keeps tool text within the bridge limit', deadline, async t => {
   const f = await fixture(t);
+  for (const name of ['bash', 'bash_output', 'job_output']) {
+    const definition = schema(name);
+    f.visible.set(name, definition);
+    f.toolStep.declarations.push(definition);
+    f.options.tools.push(definition);
+  }
   await f.assemble();
   assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
   let content = [];
   f.tools.execute = async ({ calls }) => ({
     results: [{ callId: calls[0].id, result: { isError: false, content } }],
   });
-  const run = async parts => {
+  const run = async (parts, name = 'allowed') => {
     content = parts;
-    f.authorize();
-    const reply = await f.call();
+    f.authorize(name);
+    const reply = await f.call(name);
     assert.equal(reply.isError, undefined);
     return reply.content;
   };
   assert.deepEqual(await run([{ type: 'text', text: 'plain output' }]),
     [{ type: 'text', text: 'plain output' }]);
-  for (const kept of ['before\u001b]still-after', 'before\u009dstill-after', 'before\u001bPstill-after']) {
-    assert.deepEqual(await run([{ type: 'text', text: kept }]), [{ type: 'text', text: kept }]);
+  const ordinary = '第一段\r第二段\r\n\u001b[31mred\u001b[0m\u001bPpayload\u001b\\after\u0007';
+  for (const name of ['allowed', 'bash_output', 'job_output']) {
+    assert.deepEqual(await run([{ type: 'text', text: ordinary }], name), [{ type: 'text', text: ordinary }]);
   }
-  assert.deepEqual(await run([{ type: 'text', text: 'before\u001bPpayload\u001b\\after' }]),
+  for (const kept of ['before\u001b]still-after', 'before\u009dstill-after', 'before\u001bPstill-after']) {
+    assert.deepEqual(await run([{ type: 'text', text: kept }], 'bash'), [{ type: 'text', text: kept }]);
+  }
+  assert.deepEqual(await run([{ type: 'text', text: 'before\u001bPpayload\u001b\\after' }], 'bash'),
     [{ type: 'text', text: 'beforeafter' }]);
   assert.deepEqual(await run([{ type: 'text',
-    text: '\u001b(B\u001bc\u001b[31mred\u001b[0m\u001b]8;;https://example.invalid\u0007link\u001b]8;;\u0007\n10%\r50%\r100%\r\n' }]),
+    text: '\u001b(B\u001bc\u001b[31mred\u001b[0m\u001b]8;;https://example.invalid\u0007link\u001b]8;;\u0007\n10%\r50%\r100%\r\n' }], 'bash'),
   [{ type: 'text', text: 'redlink\n100%\n' }]);
   const long = 'START-' + 'é'.repeat(5000) + 'END';
   assert.ok(Buffer.byteLength(long, 'utf8') > 8800);

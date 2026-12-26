@@ -103,108 +103,47 @@ function normalizeAssistantContent(role, content) {
   return normalized;
 }
 
-const PROMPT_PLAIN_LIMIT = 160 * 1024;
+// Compatibility margin, not an official token limit.
+const PROMPT_PLAIN_LIMIT = 140_000;
 const PROMPT_TOOL_LIMIT = 120 * 1024;
 const PROMPT_ENVELOPE_BYTES = 512;
-const TOOL_RESULT_FOLD_BYTES = 2048;
-const TOOL_RESULT_HARD_BYTES = 32 * 1024;
-const HISTORY_OMITTED = '[Earlier history omitted to fit the Antigravity CLI prompt budget.]';
 const PROMPT_TOO_LARGE_MESSAGE = 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.';
-
-function utf8Head(value, maxBytes) {
-  if (maxBytes <= 0) return '';
-  const buffer = Buffer.from(value, 'utf8');
-  if (buffer.length <= maxBytes) return value;
-  let end = maxBytes;
-  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;
-  return buffer.subarray(0, end).toString('utf8');
-}
-
-function utf8Tail(value, maxBytes) {
-  if (maxBytes <= 0) return '';
-  const buffer = Buffer.from(value, 'utf8');
-  if (buffer.length <= maxBytes) return value;
-  let start = buffer.length - maxBytes;
-  while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start++;
-  return buffer.subarray(start).toString('utf8');
-}
-
-// Fold in the middle, accounting for the marker inside the byte budget.
-function foldText(value, maxBytes) {
-  const total = Buffer.byteLength(value, 'utf8');
-  if (total <= maxBytes) return value;
-  const marker = `\n[... ${total} bytes omitted ...]\n`;
-  const available = Math.max(0, maxBytes - Buffer.byteLength(marker, 'utf8'));
-  const headBudget = Math.ceil(available / 2);
-  return utf8Head(value, headBudget) + marker + utf8Tail(value, available - headBudget);
-}
 
 function promptTooLarge() {
   return Object.assign(new Error(PROMPT_TOO_LARGE_MESSAGE), { code: 'AGY_PROMPT_TOO_LARGE' });
 }
 
 // Budget the already-rendered ACP blocks, never the caller's DSH message input.
-function budgetPrompt(prompt, groups) {
-  if (!groups.length) return prompt;
-  const hasTools = prompt.some(block => block?.type === 'text' && typeof block.text === 'string'
-    && /\[Historical tool (?:call|result) /.test(block.text));
-  const limit = hasTools ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
-  const fits = blocks => Buffer.byteLength(JSON.stringify(blocks), 'utf8') + PROMPT_ENVELOPE_BYTES <= limit;
-  const items = groups.map(group => ({ ...group, blocks: group.blocks.slice(), dropped: false }));
-  const render = () => {
-    const rendered = [];
-    let omittedRun = false;
-    for (const group of items) {
-      if (group.dropped) {
-        if (!omittedRun) rendered.push({ type: 'text', text: HISTORY_OMITTED });
-        omittedRun = true;
-        continue;
-      }
-      omittedRun = false;
-      rendered.push(...group.blocks);
-    }
-    return rendered;
-  };
-  let rendered = render();
-  if (fits(rendered)) return rendered;
-  for (const group of items) {
-    if (group.role !== 'tool' || group.protected) continue;
-    if (!group.blocks.every(block => block?.type === 'text' && typeof block.text === 'string')) continue;
-    const joined = group.blocks.map(block => block.text).join('');
-    const bytes = Buffer.byteLength(joined, 'utf8');
-    if (bytes <= TOOL_RESULT_FOLD_BYTES) continue;
-    let folded = foldText(joined, TOOL_RESULT_FOLD_BYTES);
-    if (Buffer.byteLength(folded, 'utf8') > TOOL_RESULT_HARD_BYTES) folded = foldText(folded, TOOL_RESULT_HARD_BYTES);
-    group.blocks = [{ type: 'text', text: folded }];
-    rendered = render();
-    if (fits(rendered)) return rendered;
-  }
-  for (const group of items) {
-    if (group.protected) continue;
-    group.dropped = true;
-    rendered = render();
-    if (!fits(rendered)) continue;
-    // Never return a placeholder that silently dropped the whole request.
-    if (rendered.some(block => !(block?.type === 'text' && block.text === HISTORY_OMITTED))) return rendered;
-  }
+function budgetPrompt(prompt, hasToolHistory) {
+  const limit = hasToolHistory ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
+  // Image and embedded-resource bytes have their own limits. Replace only their
+  // base64 payloads while measuring so keys, metadata and JSON syntax are counted.
+  const measured = JSON.stringify(prompt.map(block => block.type === 'image' ? { ...block, data: '' }
+    : block.type === 'resource' ? { ...block, resource: { ...block.resource, blob: '' } } : block));
+  if (Buffer.byteLength(measured, 'utf8') + PROMPT_ENVELOPE_BYTES <= limit) return prompt;
   throw promptTooLarge();
 }
 
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
 const markedSource = value => typeof value === 'string' && value.trim() !== '';
 
-// One pure-text check, only after kind/form name host context; snapshots take the form branch.
+// Exact notice pairs; these active producers omit the optional form.
 const hostContextForms = new Map([
   ['model-selection', 'notice'], ['cua-activity', 'notice'], ['plan-mode', 'notice'], ['action-cards', 'notice'],
+  ['tool-jobs', 'notice'], ['repeat-tool-reminder', 'notice'], ['timeline-priority', 'notice'],
+  ['subagent-settled', 'notice'], ['working-directory', undefined], ['user-approval', undefined], ['ptc-mode', undefined],
   ['agent-instructions', 'instructions'], ['skill-invocation', 'instructions'],
   ['skill-catalog', 'catalog'], ['session-reference', 'recall'], ['plugin-reference', 'recall'],
 ]);
+// Only these exact notices can start a host-context-only turn.
+const wakingNoticeKinds = new Set(['tool-jobs', 'subagent-settled']);
 function isHostContext(message) {
   if (message?.role !== 'user') return false;
   const kind = message.source?.kind;
   const form = message.source?.form;
-  if (!markedSource(kind) || !markedSource(form)) return false;
-  if (!((form === 'snapshot' && kind !== 'user') || hostContextForms.get(kind) === form)) return false;
+  if (!markedSource(kind)) return false;
+  if (!((form === 'snapshot' && kind !== 'user')
+      || (hostContextForms.has(kind) && hostContextForms.get(kind) === form))) return false;
   const content = message.content;
   if (!Array.isArray(content) || content.length === 0) return false;
   for (const block of content) {
@@ -213,13 +152,16 @@ function isHostContext(message) {
   return true;
 }
 
+const isRealUser = message => message?.role === 'user' && Array.isArray(message.content)
+  && message.source?.kind === 'user' && message.source.form === undefined;
+
 // Only a complete, non-blank pure-text runtime snapshot can supersede an earlier one.
 const isRuntimeContextSnapshot = message => message?.source?.kind === 'runtime-context'
   && message.source.form === 'snapshot' && isHostContext(message)
   && message.content.every(block => block.text.trim() !== '');
 
 // Host context may follow the current user, then one pure developer tool update.
-// Stop there. Do not walk past any other role.
+// Standalone notices can wake a turn, but never resume an earlier user's attachments.
 function requestUserIndex(messages, end = messages.length) {
   let index = end - 1;
   if (index < 0) return -1;
@@ -231,8 +173,15 @@ function requestUserIndex(messages, end = messages.length) {
     }
     index--;
   } else if (last?.role !== 'user') return -1;
-  while (index >= 0 && isHostContext(messages[index])) index--;
-  return index >= 0 && messages[index]?.role === 'user' ? index : -1;
+  let wake;
+  while (index >= 0 && isHostContext(messages[index])) {
+    const { kind, form } = messages[index].source;
+    if (wake === undefined && form === 'notice' && wakingNoticeKinds.has(kind)) wake = index;
+    index--;
+  }
+  if (index >= 0 && messages[index]?.role === 'user') return index;
+  if (wake !== undefined) return wake;
+  return -1;
 }
 
 // Keep the same run boundaries for replay and history verification.
@@ -250,19 +199,29 @@ function toolUpdateNames(role, blocks, start) {
 
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, {
-  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false,
+  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false, unsent = false,
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
-  const protectedUser = current >= 0 ? current
-    : messages.findLastIndex(message => message?.role === 'user' && !isHostContext(message));
   const plain = messages.length === 1 && current === 0;
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
   const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT } };
+  // Only a strictly verified unsent tail can hold several new real user requests.
+  const batch = unsent === true && current > 0 && messages.every(message =>
+    isRealUser(message) || isHostContext(message));
+  // Budget the newest request first; earlier new requests may only use what remains.
+  const prepared = new Map();
+  if (batch && Array.isArray(messages[current].content)) {
+    for (const [index, block] of messages[current].content.entries()) {
+      if (block?.type !== 'image' && block?.type !== 'file') continue;
+      signal?.throwIfAborted();
+      prepared.set(index, await attachmentBlock(block, true, options));
+    }
+  }
   const prompt = [];
-  const groups = [];
   let leading = true;
+  let hasToolHistory = false;
   signal?.throwIfAborted();
   for (const [index, message] of messages.entries()) {
     signal?.throwIfAborted();
@@ -275,6 +234,7 @@ export async function buildPrompt(messages, {
       throw new TypeError('Unsupported DSH message format.');
     }
     const parts = [];
+    const active = index === current || (batch && isRealUser(message));
     let label = '';
     switch (role) {
       case 'system': case 'developer':
@@ -282,13 +242,14 @@ export async function buildPrompt(messages, {
         break;
       case 'user':
         if (isHostContext(message)) label = '[Host context]\n';
-        else if (!plain) label = index === current ? '[Current user]\n' : '[Past user]\n';
+        else if (!plain) label = active ? '[Current user]\n' : '[Past user]\n';
         break;
       case 'assistant':
         // Add the replay header later, so reasoning-only messages leave no replay trace.
         break;
       case 'tool':
         if (typeof toolCallId !== 'string' || !toolCallId) throw new TypeError('Invalid DSH tool result.');
+        hasToolHistory = true;
         label = `[Historical tool result ${JSON.stringify(toolCallId)}${isError === true ? ' — error' : ''}; context only]\n`;
         break;
     }
@@ -304,12 +265,14 @@ export async function buildPrompt(messages, {
         case 'reasoning': case 'thinking':
           break;
         case 'image': case 'file':
-          parts.push(await attachmentBlock(block, index === current, options));
+          parts.push(index === current && prepared.has(i)
+            ? prepared.get(i) : await attachmentBlock(block, active, options));
           break;
         case 'tool-call':
           if (role !== 'assistant' || ![block.id, block.name, block.arguments].every(v => typeof v === 'string')) {
             throw new TypeError('Invalid DSH tool call.');
           }
+          hasToolHistory = true;
           parts.push(text(`[Historical tool call ${JSON.stringify(block.name)} (id ${JSON.stringify(block.id)}); context only]\n${block.arguments}`));
           break;
         case 'tool-addition': case 'tool-removal': {
@@ -324,7 +287,6 @@ export async function buildPrompt(messages, {
           throw new TypeError('Unsupported DSH content block.');
       }
     }
-    const start = prompt.length;
     if (parts.length || label) {
       const prefix = (prompt.length ? '\n\n' : '') + (role === 'assistant' ? '[Past assistant]\n' : label);
       if (prefix) {
@@ -333,18 +295,21 @@ export async function buildPrompt(messages, {
       }
       prompt.push(...parts);
     }
-    if (outboundBudget && prompt.length > start) {
-      groups.push({
-        role, blocks: prompt.slice(start),
-        protected: role === 'system' || role === 'developer' || (role === 'user' && index === protectedUser && !isHostContext(message)),
-      });
-    }
   }
-  return outboundBudget ? budgetPrompt(prompt, groups) : prompt;
+  return outboundBudget ? budgetPrompt(prompt, hasToolHistory) : prompt;
 }
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const preparedMarker = Symbol('validated history input');
+
+// Attachment refs are data, not ordered records. Sorting their object fields
+// preserves every value and array order without changing any other history.
+function orderedAttachmentRef(value) {
+  if (Array.isArray(value)) return value.map(orderedAttachmentRef);
+  if (value === null || typeof value !== 'object'
+      || (Object.getPrototypeOf(value) !== Object.prototype && Object.getPrototypeOf(value) !== null)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, orderedAttachmentRef(value[key])]));
+}
 
 function updateInputHash(hash, message, leading) {
   const { role, content, toolCallId, isError } = message ?? {};
@@ -364,7 +329,7 @@ function updateInputHash(hash, message, leading) {
       case 'image': case 'file': {
         const ref = block.attachment;
         if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) return false;
-        visible.push([block.type, block.offloaded === true, ref]);
+        visible.push([block.type, block.offloaded === true, orderedAttachmentRef(ref)]);
         break;
       }
       case 'tool-call':
@@ -389,6 +354,7 @@ function updateInputHash(hash, message, leading) {
   const entry = role === 'tool' ? [role, toolCallId, isError === true, visible]
     : role === 'system' || role === 'developer' ? [role, content.length > 0, visible]
     : isHostContext(message) ? [role, message.source.kind, message.source.form, visible]
+    : role === 'user' ? [role, isRealUser(message), visible]
     : [role, visible];
   hash.update(JSON.stringify(entry)).update('\n');
   return true;

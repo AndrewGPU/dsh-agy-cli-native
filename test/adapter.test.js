@@ -69,6 +69,7 @@ test('discovers models, streams deltas, reuses verified history and isolates for
     assert.equal(compacted.promptCount, 1);
     assert.equal(tools[0], tool);
     assert.equal(toolHistory.marker, 'host-history');
+    await assert.rejects(run([...continuation, user('x'.repeat(150_000))]), { code: 'AGY_PROMPT_TOO_LARGE' });
     assert.deepEqual(stats(await run(continuation)), { ...initial, promptCount: 2 });
 
     const fork = stats(await run([user(), message('assistant', `${first[3].block.text} (edited)`), user()]));
@@ -205,7 +206,7 @@ test('remembers validated usage_update context capacity without emitting billing
     update('usage_update', { used: 12345, size: 23456 });
     respond({ stopReason: 'end_turn', usage: { inputTokens: 2303, outputTokens: 26, cachedReadTokens: 9562,
       cachedWriteTokens: 0, thoughtTokens: 24, totalTokens: 11891 } });
-  }`, async ({ adapter, stream }) => {
+  }`, async ({ adapter, stream, settings }) => {
     assert.equal((await adapter.resolveModel(provider, 'fake-fast')).context.contextWindow, 131072);
     const events = await collect(stream());
     assert.deepEqual(events.filter(event => event.type === 'usage'), [{
@@ -219,6 +220,18 @@ test('remembers validated usage_update context capacity without emitting billing
     assert.deepEqual(models.map(row => row.context.contextWindow), [23456, 131072]);
     const { models: refreshed } = await adapter.refreshCatalogStatus();
     assert.deepEqual(refreshed.map(row => row.context.contextWindow), [23456, 131072]);
+    const original = settings.binary;
+    const capacity = async () => (await adapter.resolveModel(provider, 'fake-fast')).context.contextWindow;
+    settings.idleTimeoutMs = 3001;
+    assert.equal(await capacity(), 23456, 'unrelated config keeps the same backend capacity');
+    const prepared = await adapter.prepareCall(provider, 'fake-fast');
+    settings.binary = binary;
+    assert.equal(await capacity(), 131072);
+    const late = await collect(prepared.stream({ provider, model: 'fake-fast', messages: [user('test:stats')] }));
+    assert.ok(late.some(event => event.type === 'usage'), 'old prepared is served by A');
+    assert.equal(await capacity(), 131072);
+    settings.binary = original;
+    assert.equal(await capacity(), 131072);
   });
 });
 
@@ -286,6 +299,31 @@ test('cold start snapshots nested text and attachment data in shallow-frozen mes
       { type: 'text', text: '\n\n[Host context]\n<system-reminder>runtime</system-reminder>' },
     ]);
   }, {}, { trace: true });
+});
+
+test('verified incremental batch keeps new real user images current but never replays cold or answered history', fakeCliTest, async () => {
+  const reads = [], human = content => ({ role: 'user', source: { kind: 'user' }, content });
+  const text = value => human([{ type: 'text', text: value }]);
+  const photo = attachmentId => human([{ type: 'image', attachment: { attachmentId } }]);
+  const ctx = { get: name => name === 'attachments' ? { readImageRequest({ attachmentId }) { reads.push(attachmentId);
+    return { data: Uint8Array.of(1), mediaType: 'image/png' }; } } : undefined };
+  await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } }); continue; }
+  if (method === 'session/prompt') { chunk('message', 'reply'); respond({ stopReason: 'end_turn' }); }`,
+  async ({ stream, transcript }) => {
+    const old = photo('old'), reply = message('assistant', 'reply');
+    const reminder = { role: 'user', source: { kind: 'runtime-context', form: 'snapshot' },
+      content: [{ type: 'text', text: '<system-reminder>now</system-reminder>' }] };
+    const messages = [old, reply, photo('new'), reminder, text('question')];
+    await collect(stream('', { messages: [old] }));
+    await collect(stream('', { messages }));
+    await collect(stream('', { sessionId: 'cold', messages }));
+    await collect(stream('', { sessionId: 'cold', messages: [...messages, reply, text('next')] }));
+    const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
+    assert.deepEqual(prompts.map(row => row.prompt.filter(block => block.type === 'image').length), [1, 1, 0, 0]);
+    assert.deepEqual(reads, ['old', 'new'], 'only the verified unsent batch carries current images');
+    assert.deepEqual(prompts[1].prompt.filter(block => block.type === 'image'),
+      [{ type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
+  }, ctx, { trace: true });
 });
 
 test('busy session never sends a concurrent prompt or cancels its running turn', fakeCliTest, async () => {
@@ -1409,10 +1447,29 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
 }
 
 test('rejects a whole upstream error notice on end_turn but keeps normal replies mentioning 429', fakeCliTest, async () => {
+  const replies = {
+    attemptprose: '⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.\nThen I finished the task.',
+    attemptplain: 'API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.',
+    attemptsame: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted. I switched to local data and verified all 12 rows.',
+    attemptmismatch: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Token expired.',
+  };
+  const notices = {
+    attempt: ['⚠️ API error (attempt 3): ', 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted...'],
+    quotaExact: ['⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).'],
+    authExact: ['⚠️ API error (attempt 2): UNAUTHENTICATED (code 401): Token expired.'],
+  };
   await withPeer(`
+    const replies = ${JSON.stringify(replies)};
+    const notices = ${JSON.stringify(notices)};
     if (method === 'session/prompt') {
       const text = params.prompt.at(-1).text;
-      if (text === 'warning') {
+      if (Object.hasOwn(replies, text)) {
+        chunk('message', replies[text]);
+        respond({ stopReason: 'end_turn' });
+      } else if (Object.hasOwn(notices, text)) {
+        for (const part of notices[text]) chunk('message', part);
+        respond({ stopReason: 'end_turn' });
+      } else if (text === 'warning') {
         chunk('message', '⚠️ API error: RESOURCE_EXHAUSTED (429)');
         respond({ stopReason: 'end_turn' });
       } else if (text === 'quota') {
@@ -1465,7 +1522,8 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
   `, async ({ stream }) => {
     const expected = { code: 'AGY_UPSTREAM_ERROR',
       message: 'Antigravity CLI returned an upstream error notice instead of a reply.' };
-    for (const text of ['warning', 'quota', 'many', 'code429', 'executor', 'construct', 'verify', 'individual']) {
+    for (const text of ['warning', 'quota', 'many', 'code429', 'executor', 'construct', 'verify', 'individual',
+      ...Object.keys(notices)]) {
       await assert.rejects(collect(stream(text)), expected);
     }
     const normal = await collect(stream('normal'));
@@ -1479,6 +1537,7 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
       ['multilinequota', 'The quota check ran twice.\nThen I used another tool.'],
       ['executorprose', 'The executor failed to construct executor: then I used another tool.'],
       ['quotaplain', 'The daily quota reached its limit for one tool, so I switched tools and finished.'],
+      ...Object.entries(replies),
     ]) {
       const result = await collect(stream(key));
       assert.equal(result.find(event => event.type === 'text-delta').text, reply);

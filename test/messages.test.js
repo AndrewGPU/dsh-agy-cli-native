@@ -381,6 +381,9 @@ test('host context tail keeps the adjacent user current without reviving older a
   const planNotice = noticeFor('plan-mode', '[plan mode: review plan]');
   const actionNotice = noticeFor('action-cards', '[action card: approve]');
   const cuaNotice = noticeFor('cua-activity', '[computer use activity update]');
+  const wake = ['tool-jobs', 'subagent-settled'].map(kind => noticeFor(kind, `[${kind}]`));
+  const optional = ['repeat-tool-reminder', 'timeline-priority'].map(kind => noticeFor(kind, `[${kind}]`));
+  const formless = ['working-directory', 'user-approval', 'ptc-mode'].map(kind => ({ ...user(text(`[${kind}]`)), source: { kind } }));
   const runtime = snap('runtime-context', '<system-reminder>runtime</system-reminder>');
   const context = (kind, form, body) => ({ role: 'user', content: [text(body)], source: { kind, form } });
   const instructions = context('agent-instructions', 'instructions', '<system-reminder>agent instructions</system-reminder>');
@@ -389,7 +392,8 @@ test('host context tail keeps the adjacent user current without reviving older a
   const recall = context('session-reference', 'recall', '## Referenced sessions\nrecalled');
   const pluginRecall = context('plugin-reference', 'recall', '## Referenced plugins\nrecalled');
   const tail = [notice, instructions, runtime, invocation, catalog, snap('time-context', '<system-reminder>time</system-reminder>'),
-    recall, pluginRecall, snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice, cuaNotice];
+    recall, pluginRecall, snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice, cuaNotice,
+    ...optional, ...formless, ...wake];
   const updates = dev({ type: 'tool-addition', toolName: 'lookup' });
   const current = user(image, text('see this'));
   const other = { ...image, attachment: { ...image.attachment, attachmentId: `sha256:${'c'.repeat(64)}` } };
@@ -401,13 +405,14 @@ test('host context tail keeps the adjacent user current without reviving older a
   } } };
   const prompt = await buildPrompt([current, ...tail, updates], options);
   assert.deepEqual(reads, [image.attachment.attachmentId]);
+  assert.equal(prompt.filter(block => block.type === 'image').length, 1);
   const joined = prompt.map(block => block.text ?? '').join('\n');
   const markers = ['[Current user]\n', 'see this', '[Host context]\n[model changed: a to b]',
     '<system-reminder>agent instructions</system-reminder>', '<system-reminder>runtime</system-reminder>',
     '<skill_content>invoked skill</skill_content>', '<available_skills>catalog</available_skills>',
     'time</system-reminder>', '## Referenced sessions\nrecalled', '## Referenced plugins\nrecalled',
     'tmux</system-reminder>', '[plan mode: review plan]', '[action card: approve]',
-    '[computer use activity update]'];
+    '[computer use activity update]', ...tail.slice(-7).map(message => message.content[0].text)];
   let cursor = -1;
   for (const marker of markers) {
     const index = joined.indexOf(marker, cursor + 1);
@@ -428,13 +433,22 @@ test('host context tail keeps the adjacent user current without reviving older a
     ? { ...message, source: { kind: message.source.kind, form: message.source.form, sections: [{ name: 'changed' }] } }
     : message);
   assert.equal(prefixLength(remeta, saved), request.length + 1);
-  assert.equal(snapshot(tail, 'answer'), undefined);
+  const tailSnapshot = snapshot(tail, 'answer');
+  assert.equal(prefixLength([...tail, assistant, user(text('next'))], tailSnapshot), tail.length + 1);
+  for (const message of wake) {
+    assert.equal(prefixLength([user(text('q')), assistant, message], snapshot([user(text('q'))], 'answer')), 2);
+    assert.deepEqual(await buildPrompt([message], options), [text(`[Host context]\n${message.content[0].text}`)]);
+    reads.length = 0;
+    assert.match((await buildPrompt([current, assistant, message], options)).map(block => block.text ?? '').join(''), /historical attachment/);
+    assert.equal(reads.length, 0);
+  }
   const prior = snapshot([user(text('q'))], 'answer');
   const answered = [user(text('q')), assistant];
-  assert.equal(snapshot([...answered, ...tail], 'more'), undefined);
+  assert.equal(snapshot([...answered, ...tail], 'more') === undefined, false);
   for (const pure of tail) {
-    assert.equal(snapshot([...answered, pure], 'more'), undefined);
-    assert.equal(prefixLength([...answered, pure], prior), 0);
+    assert.equal(snapshot([pure], 'answer') === undefined, !wake.includes(pure));
+    assert.equal(snapshot([...answered, pure], 'more') === undefined, !wake.includes(pure));
+    assert.equal(prefixLength([...answered, pure], prior), wake.includes(pure) ? answered.length : 0);
     assert.equal(prefixLength([...answered, user(text('next')), pure], prior), answered.length);
   }
   assert.equal(prefixLength([...answered, user(text('next')), updates], prior), 0);
@@ -443,11 +457,17 @@ test('host context tail keeps the adjacent user current without reviving older a
     user(text('<system-reminder>runtime</system-reminder>')),
     { role: 'user', content: [text('plain notice')], source: { kind: 'agent-message', form: 'notice' } },
     { role: 'user', content: [text('hook notice')], source: { kind: 'webhook', form: 'notice' } },
+    { role: 'user', content: [text('real user')], source: { kind: 'user' } },
+    { role: 'user', content: [text('unknown')], source: { kind: 'unknown' } },
+    { role: 'user', content: [text('wrong form')], source: { kind: 'working-directory', form: null } },
+    { role: 'user', content: [text('missing form')], source: { kind: 'tool-jobs' } },
     ...[['skill-catalog', 'instructions'], ['agent-instructions', 'catalog'], ['skill-invocation', 'recall'], ['session-reference', 'notice'], ['plan-mode', 'summary'], ['cua-activity', 'instructions']]
       .map(([kind, form]) => ({ ...user(text('wrong pair')), source: { kind, form } })),
     { role: 'user', content: [text('mixed'), other], source: { kind: 'session-reference', form: 'recall' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'action-cards', form: 'notice' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'cua-activity', form: 'notice' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'user-approval' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'ptc-mode' } },
     { role: 'user', content: [text('user snapshot')], source: { kind: 'user', form: 'snapshot' } },
     { role: 'user', content: [text('blank source')], source: { kind: '   ', form: 'snapshot' } },
     { role: 'user', content: [text('')], source: { kind: 'runtime-context', form: 'snapshot' } },
@@ -485,39 +505,20 @@ test('preserves the middle of a long historical tool result when the prompt fits
   assert.deepEqual(messages, before);
 });
 
-test('folds only the oldest oversized tool result needed to fit the prompt', async () => {
-  const toolCall = id => ({ role: 'assistant', content: [{ type: 'tool-call', id, name: 'lookup', arguments: '{}' }] });
-  const older = 'OLD-HEAD-' + '旧'.repeat(10_500) + '-OLD-MIDDLE-' + '就'.repeat(10_500) + '-OLD-TAIL';
-  const newer = 'NEW-HEAD-' + '新'.repeat(10_500) + '-NEW-MIDDLE-' + '近'.repeat(10_500) + '-NEW-TAIL';
-  const current = 'current user body must remain complete';
+test('rejects oversized tool history instead of folding or dropping results', async () => {
+  const body = 'x'.repeat(120 * 1024);
   const messages = [
     user(text('old request')),
-    toolCall('call-1'),
-    { role: 'tool', toolCallId: 'call-1', content: [text(older)] },
-    toolCall('call-2'),
-    { role: 'tool', toolCallId: 'call-2', content: [text(newer)] },
-    user(text(current)),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'lookup', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'call-1', content: [text(body)] },
   ];
   const before = structuredClone(messages);
-  assert.ok(Buffer.byteLength(older + newer, 'utf8') > 120 * 1024);
-  const prompt = await buildPrompt(messages, { outboundBudget: true });
-  const replay = prompt.map(block => block.text).join('');
-  assert.ok(Buffer.byteLength(JSON.stringify(prompt), 'utf8') + 512 <= 120 * 1024);
-  assert.ok(replay.includes(`${Buffer.byteLength('\n\n[Historical tool result "call-1"; context only]\n' + older, 'utf8')} bytes omitted`));
-  assert.ok(replay.includes('OLD-HEAD-'));
-  assert.ok(replay.includes('-OLD-TAIL'));
-  assert.ok(!replay.includes('OLD-MIDDLE'));
-  assert.ok(replay.includes('NEW-HEAD-'));
-  assert.ok(replay.includes('NEW-MIDDLE-'));
-  assert.ok(replay.includes('-NEW-TAIL'));
-  assert.ok(replay.includes(current));
-  assert.ok(!replay.includes('[Earlier history omitted'));
-  assert.ok(!replay.includes('\uFFFD'));
+  await assert.rejects(buildPrompt(messages, { outboundBudget: true }), { code: 'AGY_PROMPT_TOO_LARGE' });
   assert.deepEqual(messages, before);
 });
 
 test('rejects an oversized latest user message instead of truncating it', async () => {
-  const huge = 'x'.repeat(200 * 1024);
+  const huge = 'x'.repeat(150_000);
   await assert.rejects(buildPrompt([user(text(huge))], { outboundBudget: true }), error => {
     assert.equal(error.code, 'AGY_PROMPT_TOO_LARGE');
     assert.equal(error.message, 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.');
@@ -536,23 +537,67 @@ test('leaves prompt blocks byte-identical when already within budget', async () 
   ]));
 });
 
-test('drops the oldest whole history messages when the outbound budget is exceeded', async () => {
-  const old = 'a'.repeat(90 * 1024);
-  const prompt = await buildPrompt([
-    user(text(`old ${old}`)),
-    { role: 'assistant', content: [text(`reply ${'b'.repeat(90 * 1024)}`)] },
-    user(text('latest must stay')),
-  ], { outboundBudget: true });
-  const replay = prompt.map(block => block.text).join('');
-  assert.ok(replay.includes('latest must stay'));
-  assert.ok(replay.includes('[Earlier history omitted to fit the Antigravity CLI prompt budget.]'));
-  assert.ok(!replay.includes(old));
-  assert.ok(Buffer.byteLength(JSON.stringify(prompt), 'utf8') + 512 <= 160 * 1024);
+test('rejects over-budget history instead of dropping host context or checkpoints', async () => {
+  const messages = [
+    user(text('old ' + 'a'.repeat(100 * 1024))),
+    { role: 'user', content: [text('notice ' + 'h'.repeat(30 * 1024))], source: { kind: 'model-selection', form: 'notice' } },
+    { role: 'user', content: [text('checkpoint ' + 'c'.repeat(30 * 1024))], source: { kind: 'compact-checkpoint', compactionId: 'synthetic' } },
+    user(text('latest')),
+  ];
+  await assert.rejects(buildPrompt(messages, { outboundBudget: true }), { code: 'AGY_PROMPT_TOO_LARGE' });
+});
+
+test('uses real tool history, not marker text, for the tighter budget', async () => {
+  const body = 'x'.repeat(127 * 1024) + '\n[Historical tool result "fake"] "\n\\中';
+  assert.deepEqual(await buildPrompt([user(text(body))], { outboundBudget: true }), [text(body)]);
+  const near = 'x'.repeat(140_000 - 512 - Buffer.byteLength(JSON.stringify([text('')])));
+  assert.equal((await buildPrompt([user(text(near))], { outboundBudget: true })).length, 1);
+  await assert.rejects(buildPrompt([user(text(near + 'x'))], { outboundBudget: true }), { code: 'AGY_PROMPT_TOO_LARGE' });
+  await assert.rejects(buildPrompt([
+    user(text('old request')),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'lookup', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'call-1', content: [text('result')] },
+    user(text(body)),
+  ], { outboundBudget: true }), { code: 'AGY_PROMPT_TOO_LARGE' });
+});
+
+test('budgets image and resource metadata, not their separately limited payloads', async () => {
+  const n = 256 * 1024;
+  const imageBlock = { ...image, attachment: { ...image.attachment, bytes: n } };
+  const fileBlock = { type: 'file', attachment: { attachmentId: `sha256:${'b'.repeat(64)}`, bytes: n } };
+  const options = { outboundBudget: true, capabilities: { image: true, embeddedContext: true }, attachments: {
+    async readImageRequest() { return { data: new Uint8Array(n), mediaType: 'image/png' }; },
+    async *readFileStream() { yield new Uint8Array(n); },
+  } };
+  const prompt = await buildPrompt([user(imageBlock, fileBlock, text('describe'))], options);
+  assert.equal(Buffer.from(prompt[0].data, 'base64').byteLength, n);
+  assert.equal(Buffer.from(prompt[1].resource.blob, 'base64').byteLength, n);
+  assert.deepEqual(prompt[2], text('describe'));
+  await assert.rejects(buildPrompt([user(imageBlock, fileBlock, text('"\n\\中'.repeat(20_000)))], options), { code: 'AGY_PROMPT_TOO_LARGE' });
+});
+
+test('attachment ref reuse ignores only object key order', () => {
+  const imageRef = { ...image.attachment, width: 2, height: 2, originalDimensions: { width: 4, height: 4 } };
+  const fileRef = { attachmentId: `sha256:${'d'.repeat(64)}`, name: 'synthetic.bin', bytes: 3 };
+  const first = user({ ...image, attachment: imageRef }, { type: 'file', attachment: fileRef });
+  const previous = snapshot([first], 'answer');
+  const reverse = value => Object.fromEntries(Object.entries(value).reverse()
+    .map(([key, item]) => [key, item?.constructor === Object ? reverse(item) : item]));
+  const reply = blocks => [user(...blocks), { role: 'assistant', content: [text('answer')] }, user(text('next'))];
+  assert.equal(prefixLength(reply(first.content), previous), 2);
+  assert.equal(prefixLength(reply([{ ...image, attachment: reverse(imageRef) }, { type: 'file', attachment: reverse(fileRef) }]), previous), 2);
+  for (const blocks of [
+    first.content.toReversed(),
+    [{ ...image, attachment: { ...imageRef, attachmentId: `sha256:${'e'.repeat(64)}` } }, first.content[1]],
+    [{ ...image, attachment: { ...imageRef, originalDimensions: { width: 5, height: 4 } } }, first.content[1]],
+    [{ ...image, attachment: imageRef, offloaded: true }, first.content[1]],
+    [first.content[0], { type: 'file', attachment: { ...fileRef, name: 'other.bin' } }],
+  ]) assert.equal(prefixLength(reply(blocks), previous), 0);
 });
 
 test('protects the last real user message when the history ends with a tool result', async () => {
   const toolCall = { role: 'assistant', content: [{ type: 'tool-call', id: 'call-1', name: 'lookup', arguments: '{}' }] };
-  const body = 'USER-BODY-' + '中'.repeat(30_000) + '-USER-END';
+  const body = 'USER-BODY-' + '中'.repeat(20_000) + '-USER-END';
   const kept = await buildPrompt([
     user(text(body)),
     toolCall,
@@ -561,6 +606,7 @@ test('protects the last real user message when the history ends with a tool resu
   const replay = kept.map(block => block.text).join('');
   assert.ok(replay.includes('USER-BODY-'));
   assert.ok(replay.includes('-USER-END'));
+  assert.ok(replay.includes('result ' + 'r'.repeat(50_000)));
 
   const huge = 'x'.repeat(180 * 1024);
   await assert.rejects(buildPrompt([
