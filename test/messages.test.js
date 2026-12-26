@@ -41,6 +41,32 @@ test('forwards current durable image and file refs via the host attachment metho
   ]);
 });
 
+test('unsentFrom activates only real users in a verified tail, budgeting the last request first', async () => {
+  const realUser = (...content) => ({ ...user(...content), source: { kind: 'user' } });
+  const photo = attachmentId => ({ ...image, attachment: { ...image.attachment, attachmentId } });
+  const tailFile = { ...file, attachment: { ...file.attachment, attachmentId: 'tail-file' } };
+  const messages = [realUser(photo('answered'), text('answered')), { role: 'assistant', content: [text('answer')] },
+    realUser(photo('earlier'), tailFile, text('earlier')), realUser(photo('current'), text('current'))];
+  const reads = [];
+  const attachments = {
+    async readImageRequest(ref) { reads.push(ref.attachmentId); return { data: Uint8Array.of(1), mediaType: 'image/png' }; },
+    async *readFileStream(ref) { reads.push(ref.attachmentId); yield new Uint8Array(ref.bytes); },
+  };
+  const options = { attachments, capabilities: { image: true, embeddedContext: true }, unsentFrom: 2 };
+  const prompt = await buildPrompt(messages, options);
+  assert.deepEqual(reads, ['current', 'earlier', 'tail-file']);
+  assert.equal(prompt.filter(block => block.type === 'image').length, 2);
+  assert.equal(prompt.map(block => block.text ?? '').join('').match(/historical attachment; bytes not replayed/g)?.length, 1);
+  for (const unsentFrom of [0, undefined]) {
+    reads.length = 0;
+    await buildPrompt(messages, { ...options, unsentFrom });
+    assert.deepEqual(reads, ['current'], `boundary ${unsentFrom} must not cross the answered turn`);
+  }
+  reads.length = 0;
+  await buildPrompt(messages.slice(2), { ...options, unsentFrom: 0 });
+  assert.deepEqual(reads, ['current', 'earlier', 'tail-file']);
+});
+
 test('retains prompt text when the host cannot fit an image into the remaining byte budget', async () => {
   const earlierImages = [2_000_000, 2_000_000, 2_000_000, 1_999_999]
     .map((bytes, index) => ({ ...image, attachment: { ...image.attachment, bytes, attachmentId: `sha256:${String(index).repeat(64)}` } }));
@@ -381,8 +407,9 @@ test('host context tail keeps the adjacent user current without reviving older a
   const planNotice = noticeFor('plan-mode', '[plan mode: review plan]');
   const actionNotice = noticeFor('action-cards', '[action card: approve]');
   const cuaNotice = noticeFor('cua-activity', '[computer use activity update]');
-  const wake = ['tool-jobs', 'subagent-settled'].map(kind => noticeFor(kind, `[${kind}]`));
-  const optional = ['repeat-tool-reminder', 'timeline-priority'].map(kind => noticeFor(kind, `[${kind}]`));
+  const dispatched = ['tool-jobs', 'subagent-settled', 'cua-inputs-released'].map(kind => noticeFor(kind, `[${kind}]`));
+  const optional = ['repeat-tool-reminder', 'timeline-priority', 'cua-held-inputs']
+    .map(kind => noticeFor(kind, `[${kind}]`));
   const formless = ['working-directory', 'user-approval', 'ptc-mode'].map(kind => ({ ...user(text(`[${kind}]`)), source: { kind } }));
   const runtime = snap('runtime-context', '<system-reminder>runtime</system-reminder>');
   const context = (kind, form, body) => ({ role: 'user', content: [text(body)], source: { kind, form } });
@@ -393,7 +420,7 @@ test('host context tail keeps the adjacent user current without reviving older a
   const pluginRecall = context('plugin-reference', 'recall', '## Referenced plugins\nrecalled');
   const tail = [notice, instructions, runtime, invocation, catalog, snap('time-context', '<system-reminder>time</system-reminder>'),
     recall, pluginRecall, snap('tmux', '<system-reminder>tmux</system-reminder>'), planNotice, actionNotice, cuaNotice,
-    ...optional, ...formless, ...wake];
+    ...optional, ...formless, ...dispatched];
   const updates = dev({ type: 'tool-addition', toolName: 'lookup' });
   const current = user(image, text('see this'));
   const other = { ...image, attachment: { ...image.attachment, attachmentId: `sha256:${'c'.repeat(64)}` } };
@@ -412,7 +439,7 @@ test('host context tail keeps the adjacent user current without reviving older a
     '<skill_content>invoked skill</skill_content>', '<available_skills>catalog</available_skills>',
     'time</system-reminder>', '## Referenced sessions\nrecalled', '## Referenced plugins\nrecalled',
     'tmux</system-reminder>', '[plan mode: review plan]', '[action card: approve]',
-    '[computer use activity update]', ...tail.slice(-7).map(message => message.content[0].text)];
+    '[computer use activity update]', ...[...optional, ...formless, ...dispatched].map(message => message.content[0].text)];
   let cursor = -1;
   for (const marker of markers) {
     const index = joined.indexOf(marker, cursor + 1);
@@ -435,7 +462,7 @@ test('host context tail keeps the adjacent user current without reviving older a
   assert.equal(prefixLength(remeta, saved), request.length + 1);
   const tailSnapshot = snapshot(tail, 'answer');
   assert.equal(prefixLength([...tail, assistant, user(text('next'))], tailSnapshot), tail.length + 1);
-  for (const message of wake) {
+  for (const message of dispatched) {
     assert.equal(prefixLength([user(text('q')), assistant, message], snapshot([user(text('q'))], 'answer')), 2);
     assert.deepEqual(await buildPrompt([message], options), [text(`[Host context]\n${message.content[0].text}`)]);
     reads.length = 0;
@@ -446,9 +473,9 @@ test('host context tail keeps the adjacent user current without reviving older a
   const answered = [user(text('q')), assistant];
   assert.equal(snapshot([...answered, ...tail], 'more') === undefined, false);
   for (const pure of tail) {
-    assert.equal(snapshot([pure], 'answer') === undefined, !wake.includes(pure));
-    assert.equal(snapshot([...answered, pure], 'more') === undefined, !wake.includes(pure));
-    assert.equal(prefixLength([...answered, pure], prior), wake.includes(pure) ? answered.length : 0);
+    assert.equal(snapshot([pure], 'answer') === undefined, !dispatched.includes(pure));
+    assert.equal(snapshot([...answered, pure], 'more') === undefined, !dispatched.includes(pure));
+    assert.equal(prefixLength([...answered, pure], prior), dispatched.includes(pure) ? answered.length : 0);
     assert.equal(prefixLength([...answered, user(text('next')), pure], prior), answered.length);
   }
   assert.equal(prefixLength([...answered, user(text('next')), updates], prior), 0);

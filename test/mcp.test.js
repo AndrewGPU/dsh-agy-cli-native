@@ -664,12 +664,14 @@ test('MCP appends only matched-result repeat notices, once, preserving errors an
   assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'tool output' }] });
 });
 
-test('MCP forwards only terminal update_goal successes alongside unrelated repeat notices', deadline, async t => {
+test('MCP forwards only terminal update_goal successes and exact held-input reminders', deadline, async t => {
   const f = await fixture(t);
-  const goal = schema('update_goal');
-  f.visible.set(goal.name, goal);
-  f.toolStep.declarations.push(goal);
-  f.options.tools.push(goal);
+  for (const name of ['update_goal', 'run_code', 'cua_run_code']) {
+    const tool = schema(name);
+    f.visible.set(tool.name, tool);
+    f.toolStep.declarations.push(tool);
+    f.options.tools.push(tool);
+  }
   await f.assemble();
   assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
   const remark = { role: 'user', source: { kind: 'repeat-tool-reminder', form: 'notice' },
@@ -701,6 +703,19 @@ test('MCP forwards only terminal update_goal successes alongside unrelated repea
   assert.deepEqual(await call('update_goal', 'complete', [complete, complete]), ['goal output']);
   assert.deepEqual(await call('allowed', 'complete', [complete]), ['goal output']);
   assert.deepEqual(await call('update_goal', 'complete', [complete], true), ['goal failed']);
+  const heldText = '<system-reminder>\nCUA inputs are still held:\n- Key "A" (held).\n</system-reminder>';
+  const held = (text = heldText, source = { kind: 'cua-held-inputs', form: 'notice' }) => ({ role: 'user',
+    content: [{ type: 'text', text }], source });
+  assert.deepEqual(await call('run_code', 'complete', [held()]), ['goal output', heldText]);
+  assert.deepEqual(await call('cua_run_code', 'complete', [held()]), ['goal output', heldText]);
+  const rejected = [
+    ['allowed', held()], ['run_code', held(heldText, { kind: 'cua-held-inputs', form: 'banner' })],
+    ['run_code', held(heldText, { kind: 'cua-inputs-released', form: 'notice' })],
+    ['run_code', held('<system-reminder>\nother reminder\n</system-reminder>')],
+    ['run_code', { ...held(), content: [{ type: 'text', text: heldText }, { type: 'text', text: 'extra' }] }],
+  ];
+  for (const [name, context] of rejected) assert.deepEqual(await call(name, 'complete', [context]), ['goal output']);
+  assert.deepEqual(await call('run_code', 'complete', [held()], true), ['goal failed']);
 });
 
 test('MCP strips terminal noise only for exact host terminal outputs, preserves other text, and keeps tool text within the bridge limit', deadline, async t => {

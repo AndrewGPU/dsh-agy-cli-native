@@ -131,12 +131,13 @@ const markedSource = value => typeof value === 'string' && value.trim() !== '';
 const hostContextForms = new Map([
   ['model-selection', 'notice'], ['cua-activity', 'notice'], ['plan-mode', 'notice'], ['action-cards', 'notice'],
   ['tool-jobs', 'notice'], ['repeat-tool-reminder', 'notice'], ['timeline-priority', 'notice'],
+  ['cua-held-inputs', 'notice'], ['cua-inputs-released', 'notice'],
   ['subagent-settled', 'notice'], ['working-directory', undefined], ['user-approval', undefined], ['ptc-mode', undefined],
   ['agent-instructions', 'instructions'], ['skill-invocation', 'instructions'],
   ['skill-catalog', 'catalog'], ['session-reference', 'recall'], ['plugin-reference', 'recall'],
 ]);
-// Only these exact notices can start a host-context-only turn.
-const wakingNoticeKinds = new Set(['tool-jobs', 'subagent-settled']);
+// Only these exact notices can stand alone as a host-dispatched request.
+const dispatchedNoticeKinds = new Set(['tool-jobs', 'subagent-settled', 'cua-inputs-released']);
 function isHostContext(message) {
   if (message?.role !== 'user') return false;
   const kind = message.source?.kind;
@@ -161,7 +162,8 @@ const isRuntimeContextSnapshot = message => message?.source?.kind === 'runtime-c
   && message.content.every(block => block.text.trim() !== '');
 
 // Host context may follow the current user, then one pure developer tool update.
-// Standalone notices can wake a turn, but never resume an earlier user's attachments.
+// A standalone host-dispatched notice can be the request, but never resumes an
+// earlier user's attachments.
 function requestUserIndex(messages, end = messages.length) {
   let index = end - 1;
   if (index < 0) return -1;
@@ -173,14 +175,14 @@ function requestUserIndex(messages, end = messages.length) {
     }
     index--;
   } else if (last?.role !== 'user') return -1;
-  let wake;
+  let dispatchedNotice;
   while (index >= 0 && isHostContext(messages[index])) {
     const { kind, form } = messages[index].source;
-    if (wake === undefined && form === 'notice' && wakingNoticeKinds.has(kind)) wake = index;
+    if (dispatchedNotice === undefined && form === 'notice' && dispatchedNoticeKinds.has(kind)) dispatchedNotice = index;
     index--;
   }
   if (index >= 0 && messages[index]?.role === 'user') return index;
-  if (wake !== undefined) return wake;
+  if (dispatchedNotice !== undefined) return dispatchedNotice;
   return -1;
 }
 
@@ -199,7 +201,7 @@ function toolUpdateNames(role, blocks, start) {
 
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, {
-  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false, unsent = false,
+  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false, unsentFrom,
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
@@ -207,9 +209,10 @@ export async function buildPrompt(messages, {
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
   const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT } };
-  // Only a strictly verified unsent tail can hold several new real user requests.
-  const batch = unsent === true && current > 0 && messages.every(message =>
-    isRealUser(message) || isHostContext(message));
+  // Only a validated, still-unsent tail can hold several current real user requests.
+  // A positive boundary keeps prior answered history historical during a fallback replay.
+  const batch = Number.isSafeInteger(unsentFrom) && unsentFrom >= 0 && current > unsentFrom
+    && messages.every((message, index) => index < unsentFrom || isRealUser(message) || isHostContext(message));
   // Budget the newest request first; earlier new requests may only use what remains.
   const prepared = new Map();
   if (batch && Array.isArray(messages[current].content)) {
@@ -234,7 +237,7 @@ export async function buildPrompt(messages, {
       throw new TypeError('Unsupported DSH message format.');
     }
     const parts = [];
-    const active = index === current || (batch && isRealUser(message));
+    const active = index === current || (batch && index >= unsentFrom && isRealUser(message));
     let label = '';
     switch (role) {
       case 'system': case 'developer':

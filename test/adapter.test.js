@@ -301,7 +301,8 @@ test('cold start snapshots nested text and attachment data in shallow-frozen mes
   }, {}, { trace: true });
 });
 
-test('verified incremental batch keeps new real user images current but never replays cold or answered history', fakeCliTest, async () => {
+test('verified incremental batch keeps new real user images current but never replays cold or answered history', fakeCliTest, async t => {
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
   const reads = [], human = content => ({ role: 'user', source: { kind: 'user' }, content });
   const text = value => human([{ type: 'text', text: value }]);
   const photo = attachmentId => human([{ type: 'image', attachment: { attachmentId } }]);
@@ -311,18 +312,30 @@ test('verified incremental batch keeps new real user images current but never re
   if (method === 'session/prompt') { chunk('message', 'reply'); respond({ stopReason: 'end_turn' }); }`,
   async ({ stream, transcript }) => {
     const old = photo('old'), reply = message('assistant', 'reply');
-    const reminder = { role: 'user', source: { kind: 'runtime-context', form: 'snapshot' },
-      content: [{ type: 'text', text: '<system-reminder>now</system-reminder>' }] };
-    const messages = [old, reply, photo('new'), reminder, text('question')];
+    const runtime = text => ({ role: 'user', source: { kind: 'runtime-context', form: 'snapshot' },
+      content: [{ type: 'text', text }] });
+    const messages = [old, reply, photo('new'), runtime('<system-reminder>stale</system-reminder>'),
+      runtime('<system-reminder>now</system-reminder>'), text('question')];
     await collect(stream('', { messages: [old] }));
     await collect(stream('', { messages }));
+    const idle = spawn.mock.calls.at(-1).this;
+    const closed = once(idle, 'close');
+    idle.stdin.end();
+    await closed;
     await collect(stream('', { sessionId: 'cold', messages }));
     await collect(stream('', { sessionId: 'cold', messages: [...messages, reply, text('next')] }));
+    await collect(stream('', { messages: [...messages, reply, photo('next'), text('last')] }));
     const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
-    assert.deepEqual(prompts.map(row => row.prompt.filter(block => block.type === 'image').length), [1, 1, 0, 0]);
-    assert.deepEqual(reads, ['old', 'new'], 'only the verified unsent batch carries current images');
+    assert.deepEqual(prompts.map(row => row.prompt.filter(block => block.type === 'image').length), [1, 1, 0, 0, 1]);
+    assert.deepEqual(reads, ['old', 'new', 'next'], 'only the verified unsent batch carries current images');
     assert.deepEqual(prompts[1].prompt.filter(block => block.type === 'image'),
       [{ type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
+    const secondText = prompts[1].prompt.map(part => part.text ?? '').join('');
+    assert.doesNotMatch(secondText, /stale/);
+    assert.match(secondText, /now/);
+    assert.equal(prompts.length, 5, 'the disconnected parked CLI is replaced with one prompt');
+    assert.notEqual(prompts.at(-1).pid, prompts[1].pid);
+    assert.match(prompts.at(-1).prompt.map(part => part.text ?? '').join(''), /\[Past assistant\]\nreply/);
   }, ctx, { trace: true });
 });
 
@@ -902,12 +915,15 @@ const catalogSpawnHandler = failAt => `if (method === 'initialize') {
 const catalogSpawns = async transcript => (await transcript()).filter(row => row.method === 'spawn').length;
 
 test('catalog probe failures coalesce automatic calls while manual refresh and cached catalog recover', fakeCliTest, async t => {
-  let now = Date.now();
-  t.mock.method(Date, 'now', () => now);
+  let now = 0;
+  let wall = 1_000_000;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.method(Date, 'now', () => wall);
   await withPeer(catalogSpawnHandler([1, 3]), async ({ adapter, transcript }) => {
     const failed = { code: 'TRANSPORT', message: 'Antigravity CLI connection was lost.' };
     const spawns = () => catalogSpawns(transcript);
     await assert.rejects(adapter.listModels(), failed);
+    wall -= 500_000;
     await assert.rejects(adapter.resolveModel(provider, 'fake-pro'), failed);
     await assert.rejects(adapter.prepareCall(provider, 'fake-fast'), failed);
     await assert.rejects(adapter.listModels(), failed);
@@ -1045,6 +1061,51 @@ test('explicit user abort cancels the active prompt and permits a fresh request'
   }, {}, { trace: true });
 });
 
+test('session-stop cancels owned work and leaves other sessions intact', fakeCliTest, async () => {
+  let onStop;
+  let detached = false;
+  const ctx = { on(event, listener) {
+    if (event !== 'workspace/session-stop') return () => {};
+    onStop = listener;
+    return () => { detached = true; onStop = undefined; };
+  } };
+  await withPeer(`if (method === 'session/prompt') {
+    memo.prompts = (memo.prompts ?? 0) + 1;
+    const stall = params.prompt[0].text.startsWith('stall');
+    chunk('message', JSON.stringify({ pid: process.pid, prompts: memo.prompts }));
+    if (!stall) respond({ stopReason: 'end_turn' });
+  }`, async ({ stream }) => {
+    const say = async (sessionId, text, history = []) => {
+      const raw = (await collect(stream(text, { sessionId, messages: [...history, user(text)] })))
+        .find(event => event.type === 'text-delta').text;
+      return { ...JSON.parse(raw), history: [...history, user(text), message('assistant', raw)] };
+    };
+    const begin = async (sessionId, purpose) => {
+      const iterator = stream('stall', { sessionId, ...(purpose && { purpose }) })[Symbol.asyncIterator]();
+      await iterator.next();
+      return { iterator, pid: JSON.parse((await iterator.next()).value.text).pid };
+    };
+    const activeA = await begin('A');
+    const pendingA = assert.rejects(activeA.iterator.next(), { code: 'ABORTED' });
+    const auxA = await begin('A', 'aux');
+    const parkedB = await say('B', 'hello B');
+    const parkedC = await say('C', 'hello C');
+    await onStop({ sessionIds: ['A', 'B', 'A', '', null, 'missing'] });
+    await pendingA;
+    await assert.rejects(auxA.iterator.next(), { code: 'ABORTED' });
+    for (const pid of [activeA.pid, auxA.pid, parkedB.pid]) {
+      assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+    }
+    const resumed = await say('C', 'again C', parkedC.history);
+    assert.deepEqual({ pid: resumed.pid, prompts: resumed.prompts }, { pid: parkedC.pid, prompts: 2 });
+    for (const request of [{}, { sessionIds: [] }, { sessionIds: 'C' }, { sessionId: '' }]) await onStop(request);
+    assert.equal((await say('C', 'still C', resumed.history)).pid, parkedC.pid);
+    await onStop({ sessionId: 'C' });
+    assert.throws(() => process.kill(parkedC.pid, 0), { code: 'ESRCH' });
+  }, ctx);
+  assert.equal(detached, true);
+});
+
 test('reuses idle text sessions on explicit effort changes and restores initial effort', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/set_config_option') memo.sets = (memo.sets ?? 0) + 1;
   if (method === 'session/prompt') {
@@ -1122,7 +1183,7 @@ test('guards explicit effort failures and cold-restarts safely when restore cann
     memo.prompts = (memo.prompts ?? 0) + 1;
     chunk('message', JSON.stringify({ pid: process.pid, prompts: memo.prompts, model, effort }));
     respond({ stopReason: 'end_turn' });
-  }`, async ({ adapter }) => {
+  }`, async ({ adapter, transcript }) => {
     const send = async (messages, overrides, sessionId = 'effort-guard') => JSON.parse((await collect(adapter.stream({
       provider, model: 'fake-pro', sessionId, messages, ...overrides,
     }))).find(e => e.type === 'text-delta').text);
@@ -1153,20 +1214,32 @@ test('guards explicit effort failures and cold-restarts safely when restore cann
       assert.deepEqual({ prompts: r2.prompts, model: r2.model, effort: r2.effort }, { prompts: 1, model: 'fake-pro', effort: 'high' });
     }
 
-    const hd1 = [user('restore-drop')];
+    const realUser = content => ({ role: 'user', source: { kind: 'user' }, content });
+    const hd1 = [realUser([
+      { type: 'image', attachment: { attachmentId: 'old', name: 'old' } },
+      { type: 'text', text: 'restore-drop' },
+    ])];
     const d1 = await send(hd1, {}, 'restore-drop');
     const hd2 = [...hd1, message('assistant', JSON.stringify(d1)), user('restore-drop')];
     const d2 = await send(hd2, { reasoningEffort: 'max' }, 'restore-drop');
     assert.equal(d2.pid, d1.pid);
-    const d3 = await send(next(hd2, d2), {}, 'restore-drop');
+    const hd3 = [...hd2, message('assistant', JSON.stringify(d2)),
+      realUser([{ type: 'image', attachment: { attachmentId: 'new', name: 'new' } }]),
+      realUser([{ type: 'text', text: 'next' }])];
+    const d3 = await send(hd3, {}, 'restore-drop');
     assert.throws(() => process.kill(d1.pid, 0), { code: 'ESRCH' });
     assert.notEqual(d3.pid, d1.pid);
     assert.deepEqual({ prompts: d3.prompts, model: d3.model, effort: d3.effort }, { prompts: 1, model: 'fake-pro', effort: 'high' });
+    const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
+    const textOf = row => row.prompt.map(part => part.text ?? '').join('');
+    assert.doesNotMatch(textOf(prompts.at(-2)), /"old"/);
+    assert.match(textOf(prompts.at(-1)), /\[image "new": ACP agent does not accept images\]/);
+    assert.match(textOf(prompts.at(-1)), /\[image "old": historical attachment; bytes not replayed\]/);
 
     const hTx = [user('restore-transport')];
     const t1 = await send(hTx, { reasoningEffort: 'max' }, 'restore-transport');
     await assert.rejects(send(next(hTx, t1), {}, 'restore-transport'), { code: 'TRANSPORT' });
-  });
+  }, {}, { trace: true });
 });
 
 test('conversation model and effort changes cannot overwrite or publish a catalog snapshot', fakeCliTest, async () => {
@@ -1281,14 +1354,19 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
 
 function resumeToolHost() {
   let assemble;
+  const reads = [];
   const agent = { session: { id: 'test-session' } };
   const tool = { name: 'eligible', description: 'fixture', parameters: { type: 'object' } };
   const services = { agents: { get: id => id === agent.session.id ? agent : undefined },
     tools: { get: (name, owner) => name === tool.name && owner === agent ? tool : undefined } };
   return {
     tool,
+    reads,
     ctx: { on(event, callback) { if (event === 'system-prompt/assemble') assemble = callback; return () => {}; },
-      get: name => services[name] },
+      get: name => name === 'attachments' ? { readImageRequest({ attachmentId }) {
+        reads.push(attachmentId);
+        return { data: Uint8Array.of(1), mediaType: 'image/png' };
+      } } : services[name] },
     async bind(signal) {
       assert.ok(assemble);
       const toolStep = { agent, declarations: [tool], declares: definition => definition === tool };
@@ -1323,6 +1401,7 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       : `{ configOptions: ${mode === 'no-effort' ? '[config()[0]]' : 'config()'} }`;
     await withPeer(`if (method === 'initialize') {
       respond({ protocolVersion: 1, agentCapabilities: {
+        promptCapabilities: { image: true },
         sessionCapabilities: ${loadMode ? '{}' : '{ resume: {} }'},
         ${loadMode || ['confirmed', 'unconfirmed'].includes(mode) ? 'loadSession: true,' : ''} mcpCapabilities: { http: true },
       } });
@@ -1377,7 +1456,10 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       const tools = [structuredClone(host.tool)];
       const toolHistory = { tools: [{ ...structuredClone(host.tool), name: 'retired' }],
         updates: [{ messageId: 'change', additions: structuredClone(tools) }] };
-      const input = [user('alpha')];
+      const input = mode === 'unconfirmed'
+        ? [{ role: 'user', source: { kind: 'user' }, content: [
+          { type: 'image', attachment: { attachmentId: 'old' } }, { type: 'text', text: 'alpha' }] }]
+        : [user('alpha')];
       if (mode === 'confirmed') input.push({ id: 'change', role: 'developer', content: [
         { type: 'tool-removal', toolName: 'retired' }, { type: 'tool-addition', toolName: 'eligible' },
       ] });
@@ -1392,7 +1474,10 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       assert.notEqual(secondSignal, firstSignal);
       assert.notEqual(secondStep, firstStep);
       assert.equal(secondStep.declarations[0], firstStep.declarations[0]);
-      const history = [...input, message('assistant', 'visible-one'), user('beta')];
+      const history = [...input, message('assistant', 'visible-one'), ...(mode === 'unconfirmed' ? [
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'image', attachment: { attachmentId: 'new' } }] },
+        { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'beta' }] },
+      ] : [user('beta')])];
       const next = mode.endsWith('-change') ? { tools, toolHistory } : structuredClone({ tools, toolHistory });
       if (mode === 'schema-change') next.tools[0].parameters.properties = { query: { type: 'string' } };
       if (mode === 'history-change') next.toolHistory.updates[0].additions[0].parameters.title = 'changed';
@@ -1442,6 +1527,12 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
         assert.doesNotMatch(secondText, /alpha|visible-one|\[Past assistant\]/);
       }
       if (loadMode) assert.doesNotMatch(secondText, /stale-replayed-answer|stale-tool-call/);
+      if (mode === 'unconfirmed') {
+        assert.deepEqual(host.reads, ['old', 'new']);
+        assert.deepEqual(prompts[1].prompt.filter(part => part.type === 'image'),
+          [{ type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
+        assert.match(secondText, /historical attachment; bytes not replayed/);
+      }
     }, host.ctx, { trace: true, maxProcesses: 1 });
   });
 }
@@ -1452,11 +1543,20 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
     attemptplain: 'API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.',
     attemptsame: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted. I switched to local data and verified all 12 rows.',
     attemptmismatch: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Token expired.',
+    usagePlain: '5-hour usage limit reached.',
+    usageProse: '⚠ 5-hour usage limit reached. I switched providers and finished the task.',
+    usageMultiline: '⚠ Out of AI credits\n\nThen I used local data.',
+    usageUnknownSuffix: '⚠ Usage limit reached. Resets in soon.',
+    usageShort: '⚠ Usage limit reached',
+    usageFiveHourShort: '⚠ 5-hour usage limit reached.',
+    creditsShort: '⚠ Out of AI credits',
   };
   const notices = {
     attempt: ['⚠️ API error (attempt 3): ', 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted...'],
     quotaExact: ['⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).'],
     authExact: ['⚠️ API error (attempt 2): UNAUTHENTICATED (code 401): Token expired.'],
+    usageLimit: ['⚠️ 5-hour usage limit reached. Resets in 2h10m.'],
+    usageSplit: ['⚠ 5-hour third-party ', 'usage limit reached. Resets in 2h10m.'],
   };
   await withPeer(`
     const replies = ${JSON.stringify(replies)};

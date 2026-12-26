@@ -158,7 +158,8 @@ function isUpstreamErrorNotice(text) {
     || new RegExp(`^${warning}[A-Z][A-Z0-9_]*\\s*\\(code \\d{3}\\):\\s*\\S.*$`).test(value)
     || new RegExp(`^${warning}(?:agent executor error|failed to construct executor)\\s*:\\s*\\S.*$`, 'i').test(value)
     || new RegExp(`^${warning}Verification Required\\.?$`).test(value)
-    || new RegExp(`^${warning}Individual quota reached\\. Please upgrade your subscription[^\\r\\n]{0,200}$`).test(value);
+    || new RegExp(`^${warning}Individual quota reached\\. Please upgrade your subscription[^\\r\\n]{0,200}$`).test(value)
+    || /^⚠\uFE0F? 5-hour (?:third-party )?usage limit reached\. Resets in (?:\d{1,2}h(?:\d{1,2}m)?|\d{1,3}m)\.$/.test(value);
 }
 
 function finishReason(stop) {
@@ -174,7 +175,7 @@ function finishReason(stop) {
 export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   const entries = new Set();
   const parked = new Map();
-  const activeKeys = new Map();
+  const activeTurns = new Set();
   const toolContext = captureToolContext(ctx);
   let currentConfig;
   let cache;
@@ -182,6 +183,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   let loading;
   let disposed;
   let warm; // At most one unbound, uninitialized CLI; never a session or bridge.
+  let stopListener;
 
   function checkLive(signal) {
     ensureRunning(signal);
@@ -210,7 +212,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     }
     if (previous?.idleTimeoutMs !== idleTimeoutMs) {
       for (const entry of parked.values()) armIdleTimer(entry);
-      if (warm?.entry?.parkedAt) armIdleTimer(warm.entry);
+      if (warm?.entry?.parkedAt !== undefined) armIdleTimer(warm.entry);
     }
     trimPool();
     return currentConfig;
@@ -270,6 +272,26 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
   function closeSoon(entry) { void close(entry).catch(() => {}); }
 
+  async function stopSessions(request) {
+    const ids = new Set();
+    if (Array.isArray(request?.sessionIds)) {
+      for (const id of request.sessionIds) if (nonempty(id)) ids.add(id);
+    } else if (nonempty(request?.sessionId)) ids.add(request.sessionId);
+    if (!ids.size) return;
+    for (const turn of activeTurns) if (ids.has(turn.owner)) turn.controller.abort();
+    const closing = [];
+    for (const entry of entries) {
+      if (nonempty(entry.owner) && ids.has(entry.owner)) closing.push(close(entry));
+    }
+    await Promise.allSettled(closing);
+  }
+
+  if (typeof ctx?.on === 'function') {
+    stopListener = ctx.on('workspace/session-stop', request => {
+      if (!disposed) return stopSessions(request);
+    });
+  }
+
   function discardWarm() {
     const slot = warm;
     warm = undefined;
@@ -281,12 +303,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     const slot = { backend };
     warm = slot;
     // This only spawns a fresh process. No ACP request, bridge, or session exists yet.
-    slot.promise = newEntry(undefined, backend, new AbortController().signal).then(async entry => {
-      slot.entry = entry;
+    slot.promise = newEntry(undefined, undefined, backend, new AbortController().signal, { holder: slot }).then(async entry => {
       await entry.spawn;
       if (slot.claimed) return entry;
       if (warm !== slot) { closeSoon(entry); return entry; }
-      entry.parkedAt = Date.now();
+      entry.parkedAt = performance.now();
       armIdleTimer(entry);
       return entry;
     });
@@ -296,20 +317,24 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     });
   }
 
-  async function takeWarm(key, backend, signal, tools) {
+  async function takeWarm(key, owner, backend, signal, tools) {
     const slot = warm;
     if (!slot || slot.backend !== backend) return;
+    checkLive(signal);
     warm = undefined; // One claimant, even while spawn is still pending.
     slot.claimed = true;
-    let entry;
+    const entry = slot.entry;
+    if (entry) {
+      entry.key = key;
+      entry.owner = owner;
+    }
     let taken = false;
     try {
-      entry = await slot.promise;
+      await slot.promise;
       checkLive(signal);
-      if (entry.closing || entry.rpc?.closed ||
-          (entry.parkedAt && Date.now() - entry.parkedAt >= currentConfig.idleTimeoutMs)) return;
+      if (!entry || entry.closing || entry.rpc?.closed ||
+          (entry.parkedAt !== undefined && performance.now() - entry.parkedAt >= currentConfig.idleTimeoutMs)) return;
       clearTimeout(entry.timer);
-      entry.key = key;
       if (tools.length) {
         entry.bridgeTask = createBridge(ctx, toolContext).then(bridge => { entry.bridge = bridge; return bridge; });
         await entry.bridgeTask;
@@ -324,7 +349,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     }
   }
 
-  async function newEntry(key, backend, signal, { tools = [], catalog } = {}) {
+  async function newEntry(key, owner, backend, signal, { tools = [], holder } = {}) {
     // Count catalog and closing entries too. A concurrent config change may
     // reduce the limit while this call is waiting for an occupied slot.
     while (entries.size >= currentConfig.maxProcesses) {
@@ -336,8 +361,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       await waitFor(unused ?? closing ?? close(idle), signal);
     }
     checkLive(signal);
-    const entry = { key, backend, controller: new AbortController() };
-    if (catalog) catalog.entry = entry;
+    const entry = { key, owner, backend, controller: new AbortController() };
+    if (holder) holder.entry = entry;
     entries.add(entry);
     entry.spawn = (async () => {
       entry.cwd = await mkdtemp(join(tmpdir(), 'agy-'));
@@ -365,7 +390,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   function takeParked(key, backend) {
     const entry = parked.get(key);
     if (entry?.backend !== backend) return;
-    if (Date.now() - entry.parkedAt >= currentConfig.idleTimeoutMs) {
+    if (performance.now() - entry.parkedAt >= currentConfig.idleTimeoutMs) {
       closeSoon(entry);
       return;
     }
@@ -376,9 +401,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
   function armIdleTimer(entry) {
     clearTimeout(entry.timer);
-    const remaining = currentConfig.idleTimeoutMs - (Date.now() - entry.parkedAt);
+    const remaining = currentConfig.idleTimeoutMs - (performance.now() - entry.parkedAt);
     if (remaining <= 0) closeSoon(entry);
-    else entry.timer = setTimeout(() => closeSoon(entry), Math.min(remaining, 2_147_483_647)).unref();
+    else entry.timer = setTimeout(() => closeSoon(entry), Math.min(Math.ceil(remaining), 2_147_483_647)).unref();
   }
 
   function trimPool() {
@@ -394,7 +419,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   }
 
   function park(entry) {
-    entry.parkedAt = Date.now();
+    entry.parkedAt = performance.now();
     parked.set(entry.key, entry);
     armIdleTimer(entry);
     trimPool();
@@ -441,7 +466,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     let entry;
     let catalog;
     try {
-      entry = await newEntry(undefined, backend, signal, { catalog: record });
+      entry = await newEntry(undefined, undefined, backend, signal, { holder: record });
       const scoped = AbortSignal.any([signal, entry.controller.signal]);
       const session = await startSession(entry, scoped);
       catalog = await session.discoverCatalog(scoped);
@@ -458,10 +483,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
   async function readCatalog({ backend, catalogTtlMs }, signal, refresh = false) {
     const cachedTtlMs = cache?.incomplete ? Math.min(30_000, catalogTtlMs) : catalogTtlMs;
-    if (!refresh && cache && Date.now() - cache.loadedAt < cachedTtlMs) return cache.catalog;
+    if (!refresh && cache && performance.now() - cache.loadedAt < cachedTtlMs) return cache.catalog;
     if (!loading) {
       if (!refresh && catalogTtlMs > 0 && catalogFailure &&
-          Date.now() - catalogFailure.at < Math.min(CATALOG_FAILURE_TTL_MS, catalogTtlMs)) {
+          performance.now() - catalogFailure.at < Math.min(CATALOG_FAILURE_TTL_MS, catalogTtlMs)) {
         throw failure(catalogFailure.code);
       }
       catalogFailure = undefined;
@@ -475,13 +500,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         // catalog, including its original expiry, stays in place.
         if (!Array.isArray(catalog?.models) || catalog.models.length === 0) throw failure('AGY_EMPTY_CATALOG');
         if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0) {
-          cache = { catalog, loadedAt: Date.now(), ...(incomplete && { incomplete: true }) };
+          cache = { catalog, loadedAt: performance.now(), ...(incomplete && { incomplete: true }) };
         }
         return catalog;
       }).catch(error => {
         if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0 &&
             CATALOG_FAILURE_CODES.has(error?.code)) {
-          catalogFailure = { code: error.code, at: Date.now() };
+          catalogFailure = { code: error.code, at: performance.now() };
         }
         throw error;
       }).finally(() => {
@@ -545,9 +570,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     });
   }
 
-  async function* generate(options, consumerSignal, prepared) {
-    const signal = options.signal ? AbortSignal.any([options.signal, consumerSignal]) : consumerSignal;
-    const key = options.purpose == null && nonempty(options.sessionId) ? options.sessionId : undefined;
+  async function* generate(options, consumer, prepared) {
+    const owner = nonempty(options.sessionId) ? options.sessionId : undefined;
+    const key = options.purpose == null ? owner : undefined;
+    const signal = options.signal ? AbortSignal.any([options.signal, consumer.signal]) : consumer.signal;
     let entry;
     let reusable = false;
     let settled = false;
@@ -556,12 +582,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     let done = false;
     let wake;
     let scoped;
+    let active;
     const notify = () => {
       const resolve = wake;
       wake = undefined;
       resolve?.();
     };
-    const release = () => { if (activeKeys.get(key) === signal) activeKeys.delete(key); };
+    const release = () => { if (active) activeTurns.delete(active); };
     const onAbort = () => {
       if (entry) void close(entry).catch(() => {}).finally(release);
     };
@@ -585,11 +612,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const hostSession = context?.session;
       // Before the first await: a later host change must not rewrite this decision.
       const lowered = Boolean(context) && outputLimitLowered(hostSession, options);
-      if (key !== undefined) {
-        if (activeKeys.has(key)) throw failure('AGY_SESSION_BUSY');
-        activeKeys.set(key, signal);
-        entry = takeParked(key, backend);
+      if (owner !== undefined) {
+        if (key !== undefined && [...activeTurns].some(turn => turn.key === key)) throw failure('AGY_SESSION_BUSY');
+        active = { key, owner, controller: consumer };
+        activeTurns.add(active);
       }
+      if (key !== undefined) entry = takeParked(key, backend);
       const messages = snapshotMessages(options.system ? [
         { role: 'system', content: [{ type: 'text', text: options.system }] }, ...options.messages,
       ] : options.messages);
@@ -612,18 +640,19 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       let restoring = false;
       let targetEffort;
       if (entry) {
-        if (!entry.rpc.closed) {
-          // Cloning can normalize prototypes even when raw settings differed.
-          const sameSettings = isDeepStrictEqual(entry.settings, settings);
+        const closed = entry.rpc.closed;
+        // Cloning can normalize prototypes even when raw settings differed.
+        const sameSettings = isDeepStrictEqual(entry.settings, settings);
+        if (!closed || (sameSettings && sameToolOwner)) {
+          const effortOnly = !sameSettings && sameToolOwner &&
+            isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
           restoring = !sameSettings && settings.effort === undefined;
           targetEffort = nonempty(settings.effort) ? settings.effort
             : restoring ? entry.session?.defaultEffort?.() : undefined;
-          const canUpdateEffort = !sameSettings && key !== undefined && !entry.bridge &&
-            sameToolOwner && nonempty(targetEffort) &&
-            isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
-          if ((sameSettings && sameToolOwner) || canUpdateEffort) {
+          const canUpdateEffort = effortOnly && key !== undefined && !entry.bridge && nonempty(targetEffort);
+          if ((sameSettings && sameToolOwner) || canUpdateEffort || (effortOnly && restoring)) {
             preparedHistory = prepareHistory(messages, entry.previous);
-            skip = preparedHistory?.length ?? 0;
+            skip = closed || (restoring && !canUpdateEffort) ? 0 : preparedHistory?.length ?? 0;
             updateEffort = Boolean(skip) && canUpdateEffort;
             resumeTools = Boolean(skip && settings.tools.length);
           }
@@ -633,7 +662,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           entry = undefined;
         }
       }
-      if (!entry) entry = await takeWarm(key, backend, signal, settings.tools) ?? await newEntry(key, backend, signal, settings);
+      if (!entry) entry = await takeWarm(key, owner, backend, signal, settings.tools) ?? await newEntry(key, owner, backend, signal, settings);
       scoped = AbortSignal.any([signal, entry.controller.signal]);
       if (updateEffort) {
         try {
@@ -648,10 +677,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           if (request && toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
           await close(entry);
           entry = undefined;
-          entry = await newEntry(key, backend, signal, settings);
+          entry = await newEntry(key, owner, backend, signal, settings);
           scoped = AbortSignal.any([signal, entry.controller.signal]);
           skip = 0;
-          preparedHistory = undefined;
           resumeTools = false;
         }
       }
@@ -674,10 +702,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
               error?.code === 'AGY_TOOL_CONTEXT_UNAVAILABLE') throw error;
           if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
           await close(entry);
-          entry = await newEntry(key, backend, signal, settings);
+          entry = await newEntry(key, owner, backend, signal, settings);
           scoped = AbortSignal.any([signal, entry.controller.signal]);
           skip = 0;
-          preparedHistory = undefined;
         }
       }
       if (!skip) {
@@ -692,8 +719,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       try {
         prompt = await waitFor(buildPrompt(messages.slice(skip), {
           attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
-          omitSupersededRuntimeContext: key !== undefined && skip === 0, outboundBudget: true,
-          unsent: skip > 0, // Only a strictly verified continuation is an unsent tail.
+          omitSupersededRuntimeContext: key !== undefined, outboundBudget: true,
+          unsentFrom: preparedHistory ? preparedHistory.length - skip : undefined,
         }), scoped);
       } catch (error) {
         // The rejected input was never sent. Only a verified continuation whose
@@ -853,7 +880,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     // AsyncGenerator.return() alone waits behind a pending next(). Abort the
     // in-flight operation first so explicit stream shutdown is prompt too.
     const consumer = new AbortController();
-    const iterator = generate(options, consumer.signal, prepared);
+    const iterator = generate(options, consumer, prepared);
     return {
       [Symbol.asyncIterator]() { return this; },
       next: value => iterator.next(value),
@@ -902,6 +929,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     stream(options) { return createStream(options); }
     dispose() {
       if (!disposed) {
+        const detach = stopListener;
+        stopListener = undefined;
+        try { if (typeof detach === 'function') detach(); } catch { /* the listener is no longer active */ }
         disposed = Promise.resolve().then(async () => {
           invalidateCatalog();
           const unused = discardWarm();

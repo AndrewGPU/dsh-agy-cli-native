@@ -322,14 +322,20 @@ function error(code, message) { return { error: { code, message } }; }
 function failure(text = 'The host tool failed or was denied.') {
   return { isError: true, content: [{ type: 'text', text }] };
 }
-function noticeText(message, goalTag) {
+function noticeText(message, goalTag, successfulTool) {
   if (!record(message) || message.role !== 'user' || !record(message.source) ||
       message.source.form !== 'notice' || !Array.isArray(message.content) ||
       message.content.length !== 1) return;
   const { kind } = message.source;
-  if (kind !== 'repeat-tool-reminder' && kind !== 'tool-goal') return;
+  if (kind !== 'repeat-tool-reminder' && kind !== 'tool-goal' && kind !== 'cua-held-inputs') return;
   const [part] = message.content;
   if (part?.type !== 'text' || !string(part.text)) return;
+  if (kind === 'cua-held-inputs') {
+    if ((successfulTool !== 'run_code' && successfulTool !== 'cua_run_code') ||
+        !part.text.startsWith('<system-reminder>\nCUA inputs are still held:\n') ||
+        !part.text.endsWith('\n</system-reminder>')) return;
+    return part.text;
+  }
   if (kind === 'tool-goal' && (!goalTag || !part.text.startsWith(`<${goalTag}>`) ||
       !part.text.endsWith(`</${goalTag}>`))) return;
   return part.text;
@@ -394,7 +400,7 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
   const goal = goals.length === 1 ? goals[0] : undefined;
   for (const notice of notices) {
     signal.throwIfAborted();
-    const text = noticeText(notice, notice === goal ? goalTag : undefined);
+    const text = noticeText(notice, notice === goal ? goalTag : undefined, failed ? undefined : toolName);
     if (!text || text.length > remaining) continue;
     const item = { type: 'text', text };
     const size = Buffer.byteLength(JSON.stringify(item)) + 1;
