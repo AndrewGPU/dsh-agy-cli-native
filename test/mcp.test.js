@@ -300,7 +300,8 @@ test('MCP projects authoritative image results within the host budget and signal
     activeHolds++;
     return () => { activeHolds--; };
   }), true);
-  const ref = { attachmentId: 'fixture' };
+  const ref = { attachmentId: 'fixture', coordinateSpace: { width: 1440, height: 900 } };
+  let pixels = { width: 1440, height: 900 };
   let reads = 0;
   let isError = false;
   let overBudget = false;
@@ -316,7 +317,7 @@ test('MCP projects authoritative image results within the host budget and signal
       await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
       signal.throwIfAborted();
     }
-    return { data: Buffer.alloc(overBudget ? target.maxImageBytes + 1 : 1), mediaType: 'image/png' };
+    return { data: Buffer.alloc(overBudget ? target.maxImageBytes + 1 : 1), mediaType: 'image/png', ...pixels };
   } };
   f.services.attachments = attachments;
   f.tools.execute = async ({ calls, signal }) => {
@@ -329,6 +330,12 @@ test('MCP projects authoritative image results within the host budget and signal
   assert.deepEqual((await f.call()).content[0], { type: 'image', data: 'AA==', mimeType: 'image/png' });
   assert.equal(reads, 1, 'offloaded bytes are not read');
   assert.equal(activeHolds, 0, 'normal image projection releases the hold');
+  pixels = { width: 960, height: 600 };
+  f.authorize();
+  const resized = (await f.call()).content;
+  assert.equal(resized[0].text, '<image_resize_notice>Coordinate space 1440x900. Convert preview pixels once using x = imageX * 1440 / 960, y = imageY * 900 / 600.</image_resize_notice>');
+  assert.deepEqual(resized.slice(1), [{ type: 'image', data: 'AA==', mimeType: 'image/png' }, { type: 'text', text: '[Image unavailable in the host tool result]' }]);
+  pixels = { width: 1440, height: 900 };
   overBudget = true;
   f.authorize();
   assert.equal((await f.call()).content[0].type, 'text');
@@ -336,7 +343,7 @@ test('MCP projects authoritative image results within the host budget and signal
     f.authorize();
     assert.equal((await f.call()).isError, true);
   }
-  assert.equal(reads, 2, 'unsuccessful or invalid execution results do not read attachments');
+  assert.equal(reads, 3, 'unsuccessful or invalid execution results do not read attachments');
   isError = false;
   started = Promise.withResolvers();
   f.authorize();
@@ -345,7 +352,7 @@ test('MCP projects authoritative image results within the host budget and signal
   assert.equal(activeHolds, 1, 'image reading starts under the execution hold');
   f.bridge.unbind();
   assert.equal((await reply).isError, true);
-  assert.equal(reads, 3);
+  assert.equal(reads, 4);
   assert.equal(activeHolds, 0, 'revocation releases the hold');
 });
 
@@ -491,6 +498,36 @@ test('bridge listed requires an authenticated nonempty live list in this lease',
   assert.equal(f.bridge.listed, false, 'empty lists do not prove discovery');
   f.bridge.unbind();
   assert.equal(f.bridge.listed, false);
+  assert.equal(await f.bridge.waitListed(100), false, 'an unbound bridge does not wait');
+  f.visible.set('allowed', f.allowed);
+  f.visible.set('duplicate', f.toolStep.declarations.find(item => item.name === 'duplicate'));
+  f.bridge.bind(f.options, 'acp-a');
+  const listed = f.bridge.waitListed(1000);
+  assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
+  assert.equal(await listed, true);
+  assert.equal(await f.bridge.waitListed(0), true, 'listed discovery confirms without waiting');
+  f.bridge.unbind();
+  f.bridge.bind(f.options, 'acp-a');
+  const unbound = f.bridge.waitListed(1000);
+  f.bridge.unbind();
+  assert.equal(await unbound, false, 'unbind releases a pending discovery');
+  const lifetime = new AbortController();
+  assert.equal(f.bridge.bind(f.options, 'acp-a', lifetime.signal), true);
+  const revoked = f.bridge.waitListed(1000);
+  lifetime.abort();
+  assert.equal(await revoked, false, 'signal revocation releases a pending discovery');
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const withdrawn = f.bridge.waitListed(1000);
+  f.visible.delete('allowed');
+  assert.deepEqual(await f.list(), ['duplicate']);
+  assert.equal(await withdrawn, false, 'withdrawal releases a pending discovery');
+  assert.equal(f.bridge.withdrawn, true, 'withdrawal remains visible when another tool is available');
+  f.bridge.unbind();
+  f.visible.set('allowed', f.allowed);
+  f.visible.delete('duplicate');
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true, 'ordinary binding keeps the available subset');
+  assert.equal(f.bridge.withdrawn, true, 'a requested tool missing at bind marks the lease withdrawn');
+  assert.deepEqual(await f.list(), ['allowed']);
 });
 
 test('bridge settled requires a live ACP lease with every observed call finished', deadline, async t => {

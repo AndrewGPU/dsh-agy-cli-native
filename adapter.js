@@ -159,7 +159,8 @@ function isUpstreamErrorNotice(text) {
     || new RegExp(`^${warning}(?:agent executor error|failed to construct executor)\\s*:\\s*\\S.*$`, 'i').test(value)
     || new RegExp(`^${warning}Verification Required\\.?$`).test(value)
     || new RegExp(`^${warning}Individual quota reached\\. Please upgrade your subscription[^\\r\\n]{0,200}$`).test(value)
-    || /^⚠\uFE0F? 5-hour (?:third-party )?usage limit reached\. Resets in (?:\d{1,2}h(?:\d{1,2}m)?|\d{1,3}m)\.$/.test(value);
+    || /^⚠\uFE0F? 5-hour (?:third-party )?usage limit reached\. Resets in (?:\d{1,2}h(?:\d{1,2}m)?|\d{1,3}m)\.$/.test(value)
+    || /^⚠\uFE0F? The stream was interrupted\. Please continue the task you were working on\.$/.test(value);
 }
 
 function finishReason(stop) {
@@ -618,14 +619,19 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         activeTurns.add(active);
       }
       if (key !== undefined) entry = takeParked(key, backend);
+      // A tool-less step still carries the same-signal owner capture. Use it only
+      // to verify attachment history after an old parked tool session loses tools.
+      const ownerContext = context ?? (!tools.length && entry?.resumableTools ? toolContext.get(options) : undefined);
+      const ownerAgent = entry?.agentRef?.deref(), ownerSession = entry?.hostSessionRef?.deref();
+      const sameOwner = ownerAgent !== undefined && ownerSession !== undefined
+        && ownerContext?.agent === ownerAgent && ownerContext.session === ownerSession;
       const messages = snapshotMessages(options.system ? [
         { role: 'system', content: [{ type: 'text', text: options.system }] }, ...options.messages,
       ] : options.messages);
       const rawSettings = { model: options.model, effort: options.reasoningEffort,
         tools, toolHistory: compaction ? undefined : options.toolHistory };
       const sameToolOwner = !rawSettings.tools.length ||
-        (entry?.resumableTools && context?.agent === entry.agentRef?.deref() &&
-          hostSession === entry.hostSessionRef?.deref() && typeof entry.session?.resume === 'function');
+        (entry?.resumableTools && sameOwner && typeof entry.session?.resume === 'function');
       // Compare before yielding; only the private snapshot may survive the turn.
       const settings = entry && !entry.rpc.closed && sameToolOwner && isDeepStrictEqual(entry.settings, rawSettings)
         ? entry.settings : structuredClone(rawSettings);
@@ -633,8 +639,19 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         provider: options.provider, sessionId: options.sessionId, purpose: options.purpose,
         signal: options.signal, tools: settings.tools,
       } };
+      // The verified prefix also bounds this request's unsent attachments. A
+      // settings change still forces its cold restart below; it must not turn
+      // an already-verified new user batch into history. An old tool session
+      // needs the same captured agent and session, never an absent identity.
+      const verifiedOwner = !entry?.resumableTools
+        || Boolean(rawSettings.tools.length ? sameToolOwner : sameOwner);
+      const preparedHistory = entry && verifiedOwner ? prepareHistory(messages, entry.previous) : undefined;
+      // A trailing pure developer tool update cannot grant reuse (skip stays 0);
+      // trim it only to locate the verified unsent boundary for attachments.
+      const boundaryHistory = preparedHistory
+        ?? (entry && verifiedOwner && messages[messages.length - 1]?.role === 'developer'
+          ? prepareHistory(messages.slice(0, -1), entry.previous) : undefined);
       let skip = 0;
-      let preparedHistory;
       let updateEffort = false;
       let resumeTools = false;
       let restoring = false;
@@ -651,7 +668,6 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             : restoring ? entry.session?.defaultEffort?.() : undefined;
           const canUpdateEffort = effortOnly && key !== undefined && !entry.bridge && nonempty(targetEffort);
           if ((sameSettings && sameToolOwner) || canUpdateEffort || (effortOnly && restoring)) {
-            preparedHistory = prepareHistory(messages, entry.previous);
             skip = closed || (restoring && !canUpdateEffort) ? 0 : preparedHistory?.length ?? 0;
             updateEffort = Boolean(skip) && canUpdateEffort;
             resumeTools = Boolean(skip && settings.tools.length);
@@ -691,13 +707,21 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           await waitFor(entry.bridgeTask, scoped);
           checkLive(scoped);
           bindBridge(entry, request, scoped);
+          if (entry.bridge.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
           await waitFor(entry.session.resume([entry.bridge.server], scoped), scoped);
           checkLive(scoped);
-          if (!entry.bridge.listed) throw failure('AGY_MCP_UNSUPPORTED');
+          if (!entry.rpc.closed && !entry.bridge.listed && !entry.bridge.withdrawn) {
+            // The resumed CLI can deliver its first tool list just after ACP confirms.
+            await waitFor(entry.bridge.waitListed(400), scoped);
+            checkLive(scoped);
+          }
+          if (entry.bridge.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+          if (entry.rpc.closed || !entry.bridge.listed) throw failure('AGY_MCP_UNSUPPORTED');
         } catch (error) {
           // No prompt was submitted yet. A failed reattachment may cold-start
           // once, but never turn cancellation or revoked authority into retry.
           checkLive(scoped);
+          if (entry.bridge?.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
           if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.rpcCode === -32800 ||
               error?.code === 'AGY_TOOL_CONTEXT_UNAVAILABLE') throw error;
           if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
@@ -720,7 +744,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         prompt = await waitFor(buildPrompt(messages.slice(skip), {
           attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
           omitSupersededRuntimeContext: key !== undefined, outboundBudget: true,
-          unsentFrom: preparedHistory ? preparedHistory.length - skip : undefined,
+          unsentFrom: boundaryHistory ? boundaryHistory.length - skip : undefined,
         }), scoped);
       } catch (error) {
         // The rejected input was never sent. Only a verified continuation whose
@@ -734,6 +758,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       if (entry.bridge) prompt.unshift({ type: 'text', text:
         `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` });
       bindBridge(entry, request, scoped, sessionId);
+      if (skip > 0 && entry.bridge?.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
       scoped.addEventListener('abort', notify, { once: true });
 
       const queue = [];

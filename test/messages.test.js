@@ -9,6 +9,8 @@ const image = {
   type: 'image',
   attachment: { attachmentId: `sha256:${'a'.repeat(64)}`, mediaType: 'image/png', bytes: 3, width: 1, height: 1 },
 };
+const resizeNotice = '<image_resize_notice>Coordinate space 1440x900. Convert preview pixels once using '
+  + 'x = imageX * 1440 / 960, y = imageY * 900 / 600.</image_resize_notice>';
 const file = {
   type: 'file',
   attachment: { attachmentId: `sha256:${'b'.repeat(64)}`, name: 'synthetic.bin', bytes: 3 },
@@ -39,6 +41,30 @@ test('forwards current durable image and file refs via the host attachment metho
       mimeType: 'application/octet-stream', blob: 'BAUG',
     } },
   ]);
+});
+
+test('adds a resize notice only for known differing pixels and remaining bytes', async () => {
+  const scaled = { ...image, attachment: { ...image.attachment, coordinateSpace: { width: 1440, height: 900 } } };
+  const shown = { type: 'image', mimeType: 'image/png', data: 'AQ==' };
+  let pixels = { width: 960, height: 600 };
+  const options = { capabilities: { image: true }, attachments: { async readImageRequest() {
+    return { data: Uint8Array.of(1), mediaType: 'image/png', ...pixels };
+  } } };
+  assert.deepEqual(await buildPrompt([user(scaled)], options), [text(resizeNotice), shown]);
+  pixels = { width: 1440, height: 900 };
+  assert.deepEqual(await buildPrompt([user(scaled)], options), [shown]);
+  pixels = { width: 960, height: 600 };
+  const invalid = { ...scaled, attachment: { ...scaled.attachment, coordinateSpace: { width: 0, height: 900 } } };
+  assert.deepEqual(await buildPrompt([user(invalid)], options), [shown]);
+  const blank = { ...shown, data: '' };
+  const base = Buffer.byteLength(JSON.stringify([text(''), blank, blank]), 'utf8') + 512;
+  const noticeCost = 1 + Buffer.byteLength(JSON.stringify(text(resizeNotice)), 'utf8');
+  const fill = remaining => 'x'.repeat(140_000 - base - remaining);
+  const budget = { ...options, outboundBudget: true };
+  assert.deepEqual(await buildPrompt([user(text(fill(noticeCost)), scaled, scaled)], budget),
+    [text(fill(noticeCost)), text(resizeNotice), shown, shown]);
+  assert.deepEqual(await buildPrompt([user(text(fill(0)), scaled, scaled)], budget),
+    [text(fill(0)), shown, shown]);
 });
 
 test('unsentFrom activates only real users in a verified tail, budgeting the last request first', async () => {
@@ -107,14 +133,15 @@ test('replays projected file handles, tool history and checkpoint text without r
     ...user(text('Generated checkpoint'), text('<summary>context</summary>')),
     source: { kind: 'compact-checkpoint', compactionId: 'synthetic' },
   };
-  const earlier = user(image, text(handle));
+  const earlier = user({ ...image, attachment: { ...image.attachment, coordinateSpace: { width: 2, height: 2 } } }, text(handle));
   const assistant = { role: 'assistant', content: [{ type: 'reasoning', text: 'synthetic private reasoning' }, text('Done')] };
   const previous = snapshot([earlier], 'Done');
   assert.equal(prefixLength([{ ...earlier, id: 'persisted' }, assistant, user(text('Next'))], previous), 2);
   assert.equal(prefixLength([checkpoint, assistant, user(text('Next'))], previous), 0);
   const toolCall = { role: 'assistant', content: [{ type: 'tool-call', id: 'call', name: 'synthetic', arguments: '{}' }] };
   const toolResult = { role: 'tool', toolCallId: 'call', isError: true, content: [text('tool output')] };
-  const prompt = await buildPrompt([checkpoint, earlier, assistant, toolCall, toolResult, user({ ...image, offloaded: true })], {
+  const prompt = await buildPrompt([checkpoint, earlier, assistant, toolCall, toolResult,
+    user({ ...image, attachment: { ...image.attachment, coordinateSpace: { width: 2, height: 2 } }, offloaded: true })], {
     capabilities: { image: true, embeddedContext: true },
     attachments: { readImageRequest: noRead, readFileStream: noRead },
   });
@@ -124,6 +151,7 @@ test('replays projected file handles, tool history and checkpoint text without r
     assert.ok(replay.includes(expected), expected);
   }
   assert.ok(!replay.includes('synthetic private reasoning'));
+  assert.ok(!replay.includes('image_resize_notice'));
 });
 
 test('cold replay coalesces only message prefixes, preserving text and image boundaries', async () => {

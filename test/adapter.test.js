@@ -67,6 +67,8 @@ test('discovers models, streams deltas, reuses verified history and isolates for
     const compacted = stats(await run([user('test:stats compact')], { purpose: 'compaction', tools, toolHistory }));
     assert.notEqual(compacted.pid, initial.pid);
     assert.equal(compacted.promptCount, 1);
+    assert.equal(compacted.model, 'fake-pro');
+    assert.equal(compacted.effort, 'high');
     assert.equal(tools[0], tool);
     assert.equal(toolHistory.marker, 'host-history');
     await assert.rejects(run([...continuation, user('x'.repeat(150_000))]), { code: 'AGY_PROMPT_TOO_LARGE' });
@@ -305,7 +307,7 @@ test('verified incremental batch keeps new real user images current but never re
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
   const reads = [], human = content => ({ role: 'user', source: { kind: 'user' }, content });
   const text = value => human([{ type: 'text', text: value }]);
-  const photo = attachmentId => human([{ type: 'image', attachment: { attachmentId } }]);
+  const photo = attachmentId => human([{ type: 'image', attachment: { attachmentId, name: attachmentId } }]);
   const ctx = { get: name => name === 'attachments' ? { readImageRequest({ attachmentId }) { reads.push(attachmentId);
     return { data: Uint8Array.of(1), mediaType: 'image/png' }; } } : undefined };
   await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } }); continue; }
@@ -336,7 +338,67 @@ test('verified incremental batch keeps new real user images current but never re
     assert.equal(prompts.length, 5, 'the disconnected parked CLI is replaced with one prompt');
     assert.notEqual(prompts.at(-1).pid, prompts[1].pid);
     assert.match(prompts.at(-1).prompt.map(part => part.text ?? '').join(''), /\[Past assistant\]\nreply/);
+    const base = [old, reply];
+    await collect(stream('', { sessionId: 'changed', messages: [old] }));
+    await collect(stream('', { sessionId: 'changed', model: 'fake-pro', messages: [...base, photo('model'), text('model?')] }));
+    await collect(stream('', { sessionId: 'changed', model: 'fake-pro', toolHistory: { changed: true },
+      messages: [...base, photo('model'), text('model?'), reply, photo('tools'), text('tools?')] }));
+    await collect(stream('', { sessionId: 'changed', model: 'fake-pro', toolHistory: { changed: true },
+      messages: [...base, photo('model'), text('model?'), reply, photo('tools'), text('tools?'), reply,
+        photo('dev'), text('dev?'), { role: 'developer', content: [{ type: 'tool-addition', toolName: 'lookup' }] }] }));
+    const rebuilt = (await transcript()).filter(row => row.method === 'session/prompt').slice(5);
+    assert.equal(rebuilt.length, 4);
+    assert.equal(new Set(rebuilt.map(row => row.pid)).size, 4, 'settings and trailing updates cold-rebuild without reuse');
+    assert.deepEqual(rebuilt.map(row => row.prompt.filter(block => block.type === 'image').length), [1, 1, 1, 1]);
+    assert.deepEqual(reads, ['old', 'new', 'next', 'old', 'model', 'tools', 'dev'],
+      'each rebuilt request reads only its current image');
+    const replayed = rebuilt.map(row => row.prompt.map(part => part.text ?? '').join(''));
+    for (const [index, current] of ['model', 'tools', 'dev'].entries()) {
+      assert.match(replayed[index + 1], /\[Past assistant\]\nreply/);
+      assert.match(replayed[index + 1], /\[image "old": historical attachment; bytes not replayed\]/);
+      assert.doesNotMatch(replayed[index + 1],
+        new RegExp(`\\[image "${current}": historical attachment; bytes not replayed\\]`));
+    }
+    assert.match(replayed[2], /\[image "model": historical attachment; bytes not replayed\]/);
+    assert.match(replayed[3], /\[image "tools": historical attachment; bytes not replayed\]/);
+    assert.match(replayed[3], /tool-addition "lookup"; no ACP tool configuration change/);
   }, ctx, { trace: true });
+});
+
+test('tool-less continuation verifies the same captured owner for batch images without reusing tools', fakeCliTest, async () => {
+  const host = resumeToolHost();
+  const human = content => ({ role: 'user', source: { kind: 'user' }, content });
+  const photo = attachmentId => human([{ type: 'image', attachment: { attachmentId, name: attachmentId } }]);
+  await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: {
+    promptCapabilities: { image: true }, sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } }); continue; }
+  if (method === 'session/resume') { respond({ configOptions: config() }); continue; }
+  if (method === 'session/prompt') { chunk('message', 'reply'); respond({ stopReason: 'end_turn' }); }`,
+  async ({ stream, transcript }) => {
+    const old = photo('old'), reply = message('assistant', 'reply');
+    const firstSignal = new AbortController().signal;
+    await host.bind(firstSignal);
+    await collect(stream('', { sessionId: 'test-session', signal: firstSignal,
+      tools: [structuredClone(host.tool)], messages: [old] }));
+    const secondSignal = new AbortController().signal;
+    await host.bind(secondSignal, []);
+    await collect(stream('', { sessionId: 'test-session', signal: secondSignal,
+      messages: [old, reply, photo('same'), human([{ type: 'text', text: 'follow' }]),
+        { role: 'developer', content: [{ type: 'tool-removal', toolName: 'eligible' }] }] }));
+    const rows = await transcript();
+    const prompts = rows.filter(row => row.method === 'session/prompt');
+    assert.equal(rows.filter(row => row.method === 'session/new').length, 2, 'tool removal cold-rebuilds');
+    assert.equal(rows.filter(row => row.method === 'session/resume').length, 0);
+    assert.notEqual(prompts[0].pid, prompts[1].pid, 'never reuses the old tool session without tools');
+    assert.deepEqual(rows.filter(row => row.method === 'session/new').map(row => row.mcpCount), [1, 0],
+      'the tool-less continuation starts no new bridge');
+    assert.deepEqual(host.reads, ['old', 'same'], 'the same captured owner restores the current batch only');
+    assert.equal(prompts[1].prompt.filter(block => block.type === 'image').length, 1);
+    const secondText = prompts[1].prompt.map(part => part.text ?? '').join('');
+    assert.match(secondText, /\[image "old": historical attachment; bytes not replayed\]/);
+    assert.doesNotMatch(secondText, /\[image "same": historical attachment; bytes not replayed\]/);
+    assert.match(secondText, /\[Past assistant\]\nreply/);
+    assert.match(secondText, /tool-removal "eligible"; no ACP tool configuration change/);
+  }, host.ctx, { trace: true });
 });
 
 test('busy session never sends a concurrent prompt or cancels its running turn', fakeCliTest, async () => {
@@ -1352,33 +1414,43 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
   }
 });
 
-function resumeToolHost() {
+function resumeToolHost(extra) {
   let assemble;
   const reads = [];
   const agent = { session: { id: 'test-session' } };
   const tool = { name: 'eligible', description: 'fixture', parameters: { type: 'object' } };
+  const declared = extra ? [tool, extra] : [tool];
   const services = { agents: { get: id => id === agent.session.id ? agent : undefined },
-    tools: { get: (name, owner) => name === tool.name && owner === agent ? tool : undefined } };
+    tools: { get: (name, owner) => owner === agent ? declared.find(item => item.name === name) : undefined } };
   return {
     tool,
+    extra,
+    services,
     reads,
     ctx: { on(event, callback) { if (event === 'system-prompt/assemble') assemble = callback; return () => {}; },
       get: name => name === 'attachments' ? { readImageRequest({ attachmentId }) {
         reads.push(attachmentId);
         return { data: Uint8Array.of(1), mediaType: 'image/png' };
       } } : services[name] },
-    async bind(signal) {
+    async bind(signal, declarations = declared) {
       assert.ok(assemble);
-      const toolStep = { agent, declarations: [tool], declares: definition => definition === tool };
+      const toolStep = { agent, declarations, declares: definition => declarations.includes(definition) };
       await assemble({}, { agent, session: agent.session, signal, modelSelection: { provider }, toolStep }, async () => ({}));
       return toolStep;
     },
   };
 }
 
-for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift',
+for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withdrawn-3', 'withdrawn-2-error',
+  'peer-close', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift',
   'effort-switch', 'effort-restore', 'schema-change', 'history-change', 'load-only', 'load-unconfirmed']) {
   test({ confirmed: 'MCP resume rotates bridge with equivalent tools and sends only incremental history after tool updates',
+    delayed: 'MCP resume waits for a delayed tools/list and sends only incremental history',
+    'withdrawn-1': 'MCP resume fails closed when a tool disappears during its first bridge check',
+    'withdrawn-2': 'MCP resume fails closed when a tool disappears while listing tools',
+    'withdrawn-3': 'MCP resume fails closed when a tool disappears before final attach',
+    'withdrawn-2-error': 'MCP resume keeps a withdrawn tool set closed when resume rejects',
+    'peer-close': 'MCP resume cold-rebuilds once when the CLI exits during the tool-list wait',
     'schema-change': 'MCP reopens when the caller edits a nested tool schema in place',
     'history-change': 'MCP reopens when a nested tool history addition changes in place',
     unconfirmed: 'unconfirmed MCP resume cold-rebuilds once before prompt with complete history',
@@ -1390,9 +1462,15 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
     'effort-restore': 'MCP resume restores initial effort on the same model and CLI with incremental history',
     'load-only': 'MCP load-only rotates bridge on session/load, ignores replayed updates and sends only incremental history',
     'load-unconfirmed': 'unconfirmed MCP load cold-rebuilds once before prompt with complete history' }[mode], fakeCliTest, async () => {
-    const host = resumeToolHost();
+    const withdrawnAt = Number(mode.match(/^withdrawn-(\d)/)?.[1] ?? 0);
+    const resumeReject = mode === 'withdrawn-2-error';
+    const host = resumeToolHost(withdrawnAt
+      ? { name: 'remaining', description: 'fixture', parameters: { type: 'object' } } : undefined);
     const effortMode = mode.startsWith('effort-');
     const loadMode = mode.startsWith('load-');
+    const lateList = mode === 'delayed' || (withdrawnAt > 0 && !resumeReject);
+    const awaitList = lateList || resumeReject || mode === 'peer-close';
+    const listedNames = withdrawnAt === 2 ? 'remaining' : withdrawnAt === 3 ? 'eligible,remaining' : 'eligible';
     const expectedEffort = mode === 'effort-switch' ? 'max' : 'high';
     const initialConfig = mode === 'no-effort-bad'
       ? "[config()[0], { category: 'thought', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }]"
@@ -1427,7 +1505,7 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
       });
       if ((await post(next, old.headers)).status !== 403) throw new Error('Old token accepted');
-      if (${mode !== 'unlisted'}) {
+      if (${mode !== 'unlisted' && !awaitList}) {
         const listed = await post(next);
         if (listed.status !== 200 || (await listed.json()).result?.tools?.map(t => t.name).join(',') !== 'eligible')
           throw new Error('Pre-bind discovery failed');
@@ -1441,7 +1519,18 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
         update('tool_call', { toolCallId: 'stale-tool-call', name: 'eligible', args: {}, rawInput: {}, status: 'pending' });
         update('tool_call_update', { toolCallId: 'stale-tool-call', status: 'completed' });
       }
+      ${resumeReject ? `const listed = await post(next);
+        if (listed.status !== 200 || (await listed.json()).result?.tools?.map(t => t.name).join(',') !== 'remaining')
+          throw new Error('Rejected resume discovery failed');
+        send({ id, error: { code: -32000, message: 'Resume rejected' } });
+        continue;` : ''}
       respond(${attachReply});
+      ${lateList ? `setTimeout(async () => {
+        const listed = await post(next);
+        if (listed.status !== 200 || (await listed.json()).result?.tools?.map(t => t.name).join(',') !== '${listedNames}')
+          throw new Error('Delayed discovery failed');
+      }, 30);` : ''}
+      ${mode === 'peer-close' ? 'setTimeout(() => process.exit(0), 30);' : ''}
       continue;
     }
     if (method === 'session/prompt') {
@@ -1453,7 +1542,7 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
     }`, async ({ stream, transcript }) => {
       const firstSignal = new AbortController().signal;
       const firstStep = await host.bind(firstSignal);
-      const tools = [structuredClone(host.tool)];
+      const tools = [structuredClone(host.tool), ...(withdrawnAt ? [structuredClone(host.extra)] : [])];
       const toolHistory = { tools: [{ ...structuredClone(host.tool), name: 'retired' }],
         updates: [{ messageId: 'change', additions: structuredClone(tools) }] };
       const input = mode === 'unconfirmed'
@@ -1471,6 +1560,12 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'stop' } });
       const secondSignal = new AbortController().signal;
       const secondStep = await host.bind(secondSignal);
+      if (withdrawnAt) {
+        const get = host.services.tools.get;
+        let reads = 0;
+        host.services.tools.get = (name, owner) =>
+          name === host.tool.name && ++reads >= withdrawnAt ? undefined : get(name, owner);
+      }
       assert.notEqual(secondSignal, firstSignal);
       assert.notEqual(secondStep, firstStep);
       assert.equal(secondStep.declarations[0], firstStep.declarations[0]);
@@ -1482,6 +1577,16 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       if (mode === 'schema-change') next.tools[0].parameters.properties = { query: { type: 'string' } };
       if (mode === 'history-change') next.toolHistory.updates[0].additions[0].parameters.title = 'changed';
       if (mode === 'no-effort') Object.setPrototypeOf(next.tools[0].parameters, null);
+      if (withdrawnAt) {
+        await assert.rejects(collect(stream('beta', { signal: secondSignal, ...next, messages: history })),
+          { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
+        const rows = await transcript();
+        assert.equal(rows.filter(row => row.method === 'session/new').length, 1, 'withdrawn tool set must not cold-rebuild');
+        assert.equal(rows.filter(row => row.method === 'session/resume').length, withdrawnAt === 1 ? 0 : 1,
+          'resume is attempted only when the first bridge check still has the tool');
+        assert.equal(rows.filter(row => row.method === 'session/prompt').length, 1, 'no prompt may omit a withdrawn tool');
+        return;
+      }
       const pending = collect(stream('beta', {
         signal: secondSignal, ...next, messages: history,
         ...(effortMode ? { model: 'fake-pro', ...(mode === 'effort-switch' ? { reasoningEffort: 'max' } : {}) } : {}),
@@ -1500,7 +1605,7 @@ for (const mode of ['confirmed', 'unconfirmed', 'unlisted', 'no-effort', 'no-eff
       assert.equal(loads.length, loadMode ? 1 : 0, 'session/load is used once only when resume is not advertised');
       assert.equal(resumes.length, loadMode || preRejected ? 0 : 1);
       assert.equal(prompts.length, 2, 'no speculative or duplicate prompt');
-      const cold = !['confirmed', 'no-effort', 'effort-switch', 'effort-restore', 'load-only'].includes(mode);
+      const cold = !['confirmed', 'delayed', 'no-effort', 'effort-switch', 'effort-restore', 'load-only'].includes(mode);
       assert.equal(opens.length, cold ? 2 : 1, 'cold rebuild exactly once on failed reattachment');
       assert.equal(new Set(prompts.map(row => row.pid)).size, cold ? 2 : 1);
       if (!preRejected) assert.equal((loadMode ? loads : resumes)[0].pid, prompts[0].pid);
@@ -1550,6 +1655,8 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
     usageShort: '⚠ Usage limit reached',
     usageFiveHourShort: '⚠ 5-hour usage limit reached.',
     creditsShort: '⚠ Out of AI credits',
+    streamProse: '⚠ The stream was interrupted. Please continue the task you were working on.\nThen I resumed and finished.',
+    streamPlain: 'The stream was interrupted. Please continue the task you were working on.',
   };
   const notices = {
     attempt: ['⚠️ API error (attempt 3): ', 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted...'],
@@ -1557,6 +1664,7 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
     authExact: ['⚠️ API error (attempt 2): UNAUTHENTICATED (code 401): Token expired.'],
     usageLimit: ['⚠️ 5-hour usage limit reached. Resets in 2h10m.'],
     usageSplit: ['⚠ 5-hour third-party ', 'usage limit reached. Resets in 2h10m.'],
+    streamSplit: ['⚠️ The stream was ', 'interrupted. Please continue the task you were working on.'],
   };
   await withPeer(`
     const replies = ${JSON.stringify(replies)};

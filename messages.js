@@ -14,7 +14,26 @@ export function promptImageTarget(maxBytes = ATTACHMENT_LIMIT) {
   return { width: 2048, height: 2048, maxImageBytes: maxBytes, imageTargetBytes: maxBytes };
 }
 
-async function attachmentBlock(block, current, { attachments, capabilities, signal, budget }) {
+const positiveSafeInteger = value => Number.isSafeInteger(value) && value > 0;
+
+// DSH adds this only in its own model serializers; ACP sends image blocks
+// directly. Map a known logical space to actual preview pixels, never infer.
+function imageResizeNotice(ref, image) {
+  const space = ref?.coordinateSpace;
+  if (!positiveSafeInteger(space?.width) || !positiveSafeInteger(space?.height) ||
+      !positiveSafeInteger(image?.width) || !positiveSafeInteger(image?.height) ||
+      (space.width === image.width && space.height === image.height)) return undefined;
+  return `<image_resize_notice>Coordinate space ${space.width}x${space.height}. `
+    + `Convert preview pixels once using x = imageX * ${space.width} / ${image.width}, `
+    + `y = imageY * ${space.height} / ${image.height}.</image_resize_notice>`;
+}
+
+export function setImageResizeNotice(notices, block, ref, image) {
+  const notice = imageResizeNotice(ref, image);
+  if (notice !== undefined) notices?.set(block, notice);
+}
+
+async function attachmentBlock(block, current, { attachments, capabilities, signal, budget, notices }) {
   const { attachment: ref, type } = block;
   if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
     throw new TypeError('Expected a durable DSH attachment reference.');
@@ -44,7 +63,9 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
     }
     if (image.data.byteLength > maxBytes) return note('image exceeds the prompt attachment budget');
     budget.remaining -= image.data.byteLength;
-    return { type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') };
+    const projected = { type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') };
+    setImageResizeNotice(notices, projected, ref, image);
+    return projected;
   }
 
   if (capabilities?.embeddedContext !== true) return note('ACP agent does not accept embedded resources');
@@ -113,15 +134,36 @@ function promptTooLarge() {
   return Object.assign(new Error(PROMPT_TOO_LARGE_MESSAGE), { code: 'AGY_PROMPT_TOO_LARGE' });
 }
 
+// Add only optional notices that still fit in the remaining measured budget.
+// Each inserted text block adds one separator plus its own JSON encoding.
+export function withImageResizeNotices(prompt, notices, remaining = Infinity) {
+  if (!notices?.size) return prompt;
+  const projected = [];
+  for (const block of prompt) {
+    const notice = block?.type === 'image' ? notices.get(block) : undefined;
+    if (notice !== undefined) {
+      const item = text(notice);
+      const cost = 1 + Buffer.byteLength(JSON.stringify(item), 'utf8');
+      if (cost <= remaining) {
+        remaining -= cost;
+        projected.push(item);
+      }
+    }
+    projected.push(block);
+  }
+  return projected;
+}
+
 // Budget the already-rendered ACP blocks, never the caller's DSH message input.
-function budgetPrompt(prompt, hasToolHistory) {
+function budgetPrompt(prompt, hasToolHistory, notices) {
   const limit = hasToolHistory ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
   // Image and embedded-resource bytes have their own limits. Replace only their
   // base64 payloads while measuring so keys, metadata and JSON syntax are counted.
   const measured = JSON.stringify(prompt.map(block => block.type === 'image' ? { ...block, data: '' }
     : block.type === 'resource' ? { ...block, resource: { ...block.resource, blob: '' } } : block));
-  if (Buffer.byteLength(measured, 'utf8') + PROMPT_ENVELOPE_BYTES <= limit) return prompt;
-  throw promptTooLarge();
+  const bytes = Buffer.byteLength(measured, 'utf8') + PROMPT_ENVELOPE_BYTES;
+  if (bytes > limit) throw promptTooLarge();
+  return withImageResizeNotices(prompt, notices, limit - bytes);
 }
 
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
@@ -208,11 +250,18 @@ export async function buildPrompt(messages, {
   const plain = messages.length === 1 && current === 0;
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
-  const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT } };
+  const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT }, notices: new Map() };
   // Only a validated, still-unsent tail can hold several current real user requests.
   // A positive boundary keeps prior answered history historical during a fallback replay.
-  const batch = Number.isSafeInteger(unsentFrom) && unsentFrom >= 0 && current > unsentFrom
-    && messages.every((message, index) => index < unsentFrom || isRealUser(message) || isHostContext(message));
+  // A trailing developer tool update was already strictly validated by requestUserIndex;
+  // it is only allowed as the final tail item, and holes in the tail are not skipped.
+  let tailValid = Number.isSafeInteger(unsentFrom) && unsentFrom >= 0 && current > unsentFrom;
+  for (let index = unsentFrom; tailValid && index < messages.length; index++) {
+    const message = messages[index];
+    tailValid = isRealUser(message) || isHostContext(message)
+      || (index === messages.length - 1 && message?.role === 'developer');
+  }
+  const batch = tailValid;
   // Budget the newest request first; earlier new requests may only use what remains.
   const prepared = new Map();
   if (batch && Array.isArray(messages[current].content)) {
@@ -299,7 +348,9 @@ export async function buildPrompt(messages, {
       prompt.push(...parts);
     }
   }
-  return outboundBudget ? budgetPrompt(prompt, hasToolHistory) : prompt;
+  return outboundBudget
+    ? budgetPrompt(prompt, hasToolHistory, options.notices)
+    : withImageResizeNotices(prompt, options.notices);
 }
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');

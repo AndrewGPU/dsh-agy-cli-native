@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
+import { setImageResizeNotice, withImageResizeNotices } from './messages.js';
 
 const PROVIDER = 'agy-cli-native';
 const MAX_TOOL_CALLS = 256;
@@ -346,6 +347,7 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
   if (typeof result?.isError !== 'boolean' || !Array.isArray(result.content)) return failure();
   const failed = result.isError;
   const content = [];
+  const resizeNotices = new Map();
   let remaining = RESULT_LIMIT - 1024; // Reserve the MCP result envelope.
   let images = 0;
   for (const part of result.content) {
@@ -371,6 +373,7 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
             if (image?.data instanceof Uint8Array && image.data.byteLength > 0 && image.data.byteLength <= maxImageBytes &&
                 typeof image.mediaType === 'string' && IMAGE_MIME.test(image.mediaType)) {
               item = { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
+              setImageResizeNotice(resizeNotices, item, ref, image);
             }
           } catch { signal.throwIfAborted(); }
         } else if (!ref && string(part.data) && part.data.length <= Math.floor(maxImageBytes / 3) * 4 &&
@@ -408,7 +411,11 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
     remaining -= size;
     content.push(item);
   }
-  return failed ? { isError: true, content } : { content };
+  // Optional notices are settled only from space left after all original
+  // tool content and notices; they never displace or fail those items.
+  return failed
+    ? { isError: true, content }
+    : { content: withImageResizeNotices(content, resizeNotices, remaining) };
 }
 
 function abortsFor(req, res) {
@@ -486,6 +493,7 @@ export async function createBridge(ctx, toolContext) {
       current.signal.removeEventListener('abort', current.onAbort);
       current.revocation.abort();
       current.seen.clear();
+      current.listedWait?.(false);
     }
   }
 
@@ -509,6 +517,7 @@ export async function createBridge(ctx, toolContext) {
     // The adapter lifetime can only narrow a lease authorized by the host signal.
     const signal = adapterSignal === undefined ? context.signal : AbortSignal.any([context.signal, adapterSignal]);
     const tools = toolCatalog(options.tools, context.declarations);
+    const requested = tools.size;
     const registry = ctx.get?.('tools');
     const definitions = scopedDefinitions(registry, context.agent);
     const view = declaredView(context);
@@ -533,7 +542,8 @@ export async function createBridge(ctx, toolContext) {
     compactLargeCatalog(tools, wireDelta);
     const current = { request: { provider, sessionId, purpose, signal: options.signal }, context,
       tools, wireTools, seen: new Map(), grantSequence: 0, acpSessionId, adapterSignal, signal,
-      listed: false, withdrawn: false, revocation: new AbortController(), onAbort: () => {
+      listed: false, withdrawn: tools.size < requested, listedWait: undefined,
+      revocation: new AbortController(), onAbort: () => {
         if (lease === current) unbind();
       } };
     lease = current;
@@ -570,12 +580,32 @@ export async function createBridge(ctx, toolContext) {
       toolContext.get(current.request) === current.context;
   }
 
+  function waitListed(timeoutMs) {
+    const current = lease;
+    if (!current || closing || current.withdrawn || !live(current)) return Promise.resolve(false);
+    if (current.listed) return Promise.resolve(true);
+    if (current.listedWait) return Promise.resolve(false);
+    return new Promise(resolve => {
+      let timer;
+      const settle = value => {
+        if (current.listedWait !== settle) return;
+        current.listedWait = undefined;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      current.listedWait = settle;
+      timer = setTimeout(() => settle(false), timeoutMs);
+      timer.unref?.();
+    });
+  }
+
   function available(current, name, registry = ctx.get?.('tools'), view, definitions) {
     if (!current.tools.has(name)) return false;
     if (isDeclaredNow(registry, current.context, name, view, definitions)) return true;
     // An observed withdrawal never regains authority within this lease.
     current.tools.delete(name);
     current.withdrawn = true;
+    current.listedWait?.(false);
     for (const pending of current.seen.values()) if (pending.tool.name === name) {
       pending.grant = undefined;
       pending.inflight?.abort();
@@ -776,7 +806,10 @@ export async function createBridge(ctx, toolContext) {
     }
     if (!requestSignal.aborted) {
       const delivered = send(res, 200, { jsonrpc: '2.0', id, ...reply });
-      if (listed && delivered && live(current) && !current.withdrawn) current.listed = true;
+      if (listed && delivered && live(current) && !current.withdrawn) {
+        current.listed = true;
+        current.listedWait?.(true);
+      }
     }
   }
 
@@ -812,12 +845,13 @@ export async function createBridge(ctx, toolContext) {
   }
   const server = Object.freeze({ type: 'http', name: serverName, url: origin + path,
     headers: Object.freeze([Object.freeze({ name: TOKEN, value: token })]) });
-  return { server, bind, attach, unbind, close, observe, permission,
+  return { server, bind, attach, unbind, close, observe, permission, waitListed,
     get settled() {
       const current = lease;
       return !!current?.acpSessionId && !closing && live(current) && !current.withdrawn &&
         [...current.seen.values()].every(pending => pending.finished && !pending.grant && !pending.inflight);
     },
+    get withdrawn() { return !!(!closing && live(lease) && lease.withdrawn); },
     get listed() { return !!(!closing && live(lease) && !lease.withdrawn && lease.listed); },
     get executed() { return executed; },
   };
