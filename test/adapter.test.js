@@ -139,7 +139,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     row.prompt = params?.prompt;
   } else if (method === 'session/set_config_option') {
     row.configId = params?.configId;
-    if (row.configId === 'model') ({ value: row.value, sessionId: row.sessionId } = params);
+    ({ value: row.value, sessionId: row.sessionId } = params);
   }
   appendFileSync(${JSON.stringify(tracePath)}, JSON.stringify(row) + '\\n');` : ''}
   ${handler}
@@ -1602,7 +1602,8 @@ const replayCases = {
 
 for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withdrawn-3', 'withdrawn-2-error',
   'peer-close', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift',
-  'effort-switch', 'effort-restore', 'schema-change', 'history-change', 'load-only', 'load-unconfirmed',
+  'effort-switch', 'effort-restore', 'effort-reject', 'effort-revoke', 'effort-rebind', 'effort-cancel',
+  'schema-change', 'history-change', 'load-only', 'load-unconfirmed',
   'load-empty', 'load-wrong-user', 'load-old-answer', 'load-image-mismatch',
   ...Object.keys(fallbackCases)]) {
   test({ confirmed: 'MCP resume rotates bridge with equivalent tools and sends only incremental history after tool updates',
@@ -1621,6 +1622,10 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     'no-effort-drift': 'MCP resume rejects added thought_level when absent originally and cold-rebuilds',
     'effort-switch': 'MCP resume switches effort on the same model and CLI with incremental history',
     'effort-restore': 'MCP resume restores initial effort on the same model and CLI with incremental history',
+    'effort-reject': 'MCP local effort rejection keeps the verified tool session for a corrected reattach',
+    'effort-revoke': 'MCP local effort rejection closes the tool session when its captured tool context is replaced',
+    'effort-rebind': 'MCP local effort rejection closes the tool session when the same-signal capture is replaced',
+    'effort-cancel': 'MCP local effort rejection after cancellation closes the tool session',
     'load-only': 'MCP load-only verifies the committed replay and sends only incremental history',
     'load-unconfirmed': 'unconfirmed MCP load cold-rebuilds once before prompt with complete history',
     'load-empty': 'MCP load replay without user or answer evidence cold-rebuilds once with complete history',
@@ -1651,7 +1656,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     const lateList = mode === 'delayed' || (withdrawnAt > 0 && !resumeReject);
     const awaitList = lateList || resumeReject || mode === 'peer-close';
     const listedNames = withdrawnAt === 2 ? 'remaining' : withdrawnAt === 3 ? 'eligible,remaining' : 'eligible';
-    const expectedEffort = mode === 'effort-switch' ? 'max' : 'high';
+    const expectedEffort = ['effort-switch', 'effort-reject'].includes(mode) ? 'max' : 'high';
     const initialConfig = mode === 'no-effort-bad'
       ? "[config()[0], { category: 'thought', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }]"
       : mode.startsWith('no-effort') ? '[config()[0]]' : 'config()';
@@ -1785,7 +1790,8 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       }));
       assert.equal(first.find(event => event.type === 'text-delta')?.text, 'visible-one');
       assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'stop' } });
-      const secondSignal = new AbortController().signal;
+      const secondController = new AbortController();
+      const secondSignal = secondController.signal;
       const secondStep = await host.bind(secondSignal);
       const revokeAt = withdrawnAt || (mode === 'fallback-revoked' ? 3 : 0);
       if (revokeAt) {
@@ -1815,9 +1821,36 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
         assert.equal(rows.filter(row => row.method === 'session/prompt').length, 1, 'no second prompt may be sent');
         return;
       }
+      let attemptSignal = secondSignal;
+      let attemptEffort = mode === 'effort-switch' ? 'max' : undefined;
+      if (['effort-reject', 'effort-revoke', 'effort-rebind', 'effort-cancel'].includes(mode)) {
+        const before = await transcript();
+        const firstPid = before.find(row => row.method === 'session/prompt').pid;
+        const rejected = '__rejected_effort_input__';
+        const failed = collect(stream(rejected, {
+          signal: secondSignal, ...next, messages: [...history.slice(0, -1), user(rejected)],
+          model: 'fake-pro', reasoningEffort: 'ultra',
+        }));
+        // The local rejection resumes on the first await; cancel or replace the capture before then.
+        if (mode === 'effort-cancel') secondController.abort();
+        else if (mode === 'effort-revoke') await host.bind(new AbortController().signal);
+        else if (mode === 'effort-rebind') await host.bind(secondSignal);
+        await assert.rejects(failed, { code: mode === 'effort-cancel' ? 'ABORTED' : 'AGY_EFFORT_UNAVAILABLE' });
+        if (mode === 'effort-reject') {
+          assert.doesNotThrow(() => process.kill(firstPid, 0), 'the verified tool session remains parked');
+        } else {
+          assert.throws(() => process.kill(firstPid, 0), { code: 'ESRCH' },
+            'revoked authority or cancellation must not retain the tool session');
+        }
+        assert.deepEqual(await transcript(), before, 'a rejected local effort sends no config, attach or prompt request');
+        if (mode !== 'effort-reject') return;
+        attemptSignal = new AbortController().signal;
+        await host.bind(attemptSignal);
+        attemptEffort = 'max';
+      }
       const pending = collect(stream('beta', {
-        signal: secondSignal, ...next, messages: history,
-        ...(effortMode ? { model: 'fake-pro', ...(mode === 'effort-switch' ? { reasoningEffort: 'max' } : {}) } : {}),
+        signal: attemptSignal, ...next, messages: history,
+        ...(effortMode ? { model: 'fake-pro', ...(attemptEffort ? { reasoningEffort: attemptEffort } : {}) } : {}),
       }));
       next.tools[0].parameters.type = 'invalid'; // Must not alter the in-flight bridge's schema.
       const second = await pending;
@@ -1847,7 +1880,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       assert.deepEqual(rows.filter(row => row.method === 'session/resume' || row.method === 'session/load')
         .map(row => row.method), attachMethods, 'attachments follow the advertised and rejected path');
       assert.equal(prompts.length, thirdRound ? 3 : 2, 'no speculative or duplicate prompt');
-      const cold = !['confirmed', 'delayed', 'no-effort', 'effort-switch', 'effort-restore', 'load-only',
+      const cold = !['confirmed', 'delayed', 'no-effort', 'effort-switch', 'effort-restore', 'effort-reject', 'load-only',
         'fallback-method', 'fallback-read', 'fallback-method-reuse-missing'].includes(mode);
       assert.equal(opens.length, cold || thirdCold ? 2 : 1, 'cold rebuild exactly once on failed reattachment');
       assert.equal(new Set(prompts.map(row => row.pid)).size, cold || thirdCold ? 2 : 1);
@@ -1863,12 +1896,21 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
           row.method === 'session/set_config_option' && row.configId === 'thought_level' && row.pid === prompts[0].pid);
         assert.ok(setIdx > firstPromptIdx && setIdx < rows.findIndex(row => row.method === 'session/resume'));
       }
+      if (mode === 'effort-reject') {
+        assert.deepEqual(rows.filter(row => row.method === 'session/set_config_option' && row.configId === 'thought_level')
+          .map(row => [row.value, row.pid]), [['max', prompts[0].pid]],
+          'only the corrected effort is sent to the original process');
+      }
       const guidance = 'Only use tools from MCP server ';
       const firstText = prompts[0].prompt.map(part => part.text ?? '').join('');
       const secondText = prompts[1].prompt.map(part => part.text ?? '').join('');
       assert.equal(firstText.split(guidance).length, 2);
       assert.equal(secondText.split(guidance).length, 2);
       assert.match(secondText, /beta/);
+      if (mode === 'effort-reject') {
+        assert.deepEqual(prompts[1].prompt.filter(part => !part.text?.startsWith(guidance)),
+          [{ type: 'text', text: 'beta' }], 'only the corrected input is sent, not the rejected one');
+      }
       if (thirdRound) {
         const thirdText = prompts[2].prompt.map(part => part.text ?? '').join('');
         assert.match(thirdText, /gamma/);

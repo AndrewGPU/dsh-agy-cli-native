@@ -476,10 +476,11 @@ test('host context tail keeps the adjacent user current without reviving older a
   dispatched.push(
     { role: 'user', content: [text('relayed task')], source: { kind: 'agent-message', form: 'relay', senderSessionId: 'child' } },
     { role: 'user', content: [text('answered question')], source: { kind: 'user-question-reply', callId: 'q1', outcome: 'answered' } },
+    { role: 'user', content: [text('Cordis host runner update')], source: { kind: 'cordis-host-runner' } },
     { role: 'user', content: [text('Claude hook context')], source: { kind: 'hooks-claude-code' } },
     { role: 'user', content: [text('Codex hook context')], source: { kind: 'hooks-codex' } },
   );
-  const optional = ['repeat-tool-reminder', 'timeline-priority', 'cua-held-inputs']
+  const optional = ['repeat-tool-reminder', 'timeline-priority', 'cua-held-inputs', 'tool-goal']
     .map(kind => noticeFor(kind, `[${kind}]`));
   const formless = ['working-directory', 'user-approval', 'ptc-mode'].map(kind => ({ ...user(text(`[${kind}]`)), source: { kind } }));
   const runtime = snap('runtime-context', '<system-reminder>runtime</system-reminder>');
@@ -544,6 +545,7 @@ test('host context tail keeps the adjacent user current without reviving older a
   const answered = [user(text('q')), assistant];
   assert.equal(snapshot([...answered, ...tail], 'more') === undefined, false);
   for (const pure of tail) {
+    assert.equal((await buildPrompt([current, pure], options)).filter(block => block.type === 'image').length, 1);
     assert.equal(snapshot([pure], 'answer') === undefined, !dispatched.includes(pure));
     assert.equal(snapshot([...answered, pure], 'more') === undefined, !dispatched.includes(pure));
     assert.equal(prefixLength([...answered, pure], prior), dispatched.includes(pure) ? answered.length : 0);
@@ -566,7 +568,8 @@ test('host context tail keeps the adjacent user current without reviving older a
     { role: 'user', content: [text('unknown')], source: { kind: 'unknown' } },
     { role: 'user', content: [text('wrong form')], source: { kind: 'working-directory', form: null } },
     { role: 'user', content: [text('missing form')], source: { kind: 'tool-jobs' } },
-    ...[['skill-catalog', 'instructions'], ['agent-instructions', 'catalog'], ['skill-invocation', 'recall'], ['session-reference', 'notice'], ['plan-mode', 'summary'], ['cua-activity', 'instructions']]
+    { role: 'user', content: [text('goal without form')], source: { kind: 'tool-goal' } },
+    ...[['skill-catalog', 'instructions'], ['agent-instructions', 'catalog'], ['skill-invocation', 'recall'], ['session-reference', 'notice'], ['plan-mode', 'summary'], ['cua-activity', 'instructions'], ['cordis-host-runner', 'notice'], ['tool-goal', 'relay']]
       .map(([kind, form]) => ({ ...user(text('wrong pair')), source: { kind, form } })),
     { role: 'user', content: [text('mixed'), other], source: { kind: 'session-reference', form: 'recall' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'action-cards', form: 'notice' } },
@@ -575,6 +578,8 @@ test('host context tail keeps the adjacent user current without reviving older a
     { role: 'user', content: [text('mixed'), other], source: { kind: 'ptc-mode' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'agent-message', form: 'relay' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'user-question-reply' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'cordis-host-runner' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'tool-goal', form: 'notice' } },
     { role: 'user', content: [text('user snapshot')], source: { kind: 'user', form: 'snapshot' } },
     { role: 'user', content: [text('blank source')], source: { kind: '   ', form: 'snapshot' } },
     { role: 'user', content: [text('')], source: { kind: 'runtime-context', form: 'snapshot' } },

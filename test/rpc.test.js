@@ -252,6 +252,22 @@ function idlePeer(t) {
         if (mode === 'keepalive') {
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } });
           if (count === 8) { clearInterval(iv); send({ id, result: { ok: true, count } }); }
+        } else if (mode === 'thought-keepalive') {
+          update({ sessionUpdate: 'agent_thought_chunk',
+            content: { type: 'text', text: count % 2 ? ' ' : ' \\n\\t' } });
+          if (count === 10) { clearInterval(iv); send({ id, result: { ok: true, count } }); }
+        } else if (mode === 'tool-keepalive') {
+          if (count === 8) update({ sessionUpdate: 'tool_call', toolCallId: 'call-1', status: 'pending' });
+          if (count === 20) update({ sessionUpdate: 'tool_call', toolCallId: 'call-2', status: 'pending' });
+          if (count === 28) { clearInterval(iv); send({ id, result: { ok: true } }); }
+        } else if (mode === 'noise') {
+          update({ sessionUpdate: 'session_info_update', title: 'title-' + count });
+          update({ sessionUpdate: 'available_commands_update', availableCommands: [] });
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '' } });
+          update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '' } });
+          update({ sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'in_progress' });
+          update({ sessionUpdate: 'tool_call', status: 'pending' });
+          if (count === 10) { clearInterval(iv); send({ id, result: { late: true } }); }
         } else if (mode === 'usage-change') {
           if (count === 5) usage(5, 100);
           if (count === 10) usage(6, 100);
@@ -293,6 +309,37 @@ test('prompt idle timer refreshes on text and changed usage but not repeated or 
   assert.ok(seen.some(p => p.update.used === 10 && p.update.size === 100)
     && seen.some(p => p.update.used === 10 && p.update.size === 101)
     && seen.some(p => invalidUsage.some(([used, size]) => p.update.used === used && p.update.size === size)));
+});
+
+test('prompt idle timer refreshes on spaced thought and new tool calls', { timeout: 8000 }, async (t) => {
+  const thoughts = [];
+  const thinking = idlePeer(t);
+  await thinking.request('test/barrier');
+  assert.deepEqual(await thinking.request('session/prompt', { sessionId: 'thought-keepalive' }, {
+    timeoutMs: 300, onUpdate: p => thoughts.push(p.update),
+  }), { ok: true, count: 10 });
+  assert.equal(thoughts.length, 10);
+  assert.ok(thoughts.every(u => u.sessionUpdate === 'agent_thought_chunk' &&
+    typeof u.content.text === 'string' && u.content.text.length > 0 && u.content.text.trim() === ''));
+
+  const tool = idlePeer(t);
+  await tool.request('test/barrier');
+  assert.deepEqual(await tool.request('session/prompt', { sessionId: 'tool-keepalive' }, { timeoutMs: 800 }),
+    { ok: true });
+});
+
+test('prompt idle timer is not extended by metadata, empty chunks, or repeated in_progress', { timeout: 5000 }, async (t) => {
+  const rpc = idlePeer(t);
+  await rpc.request('test/barrier');
+  const delivered = [];
+  await assert.rejects(rpc.request('session/prompt', { sessionId: 'noise' }, {
+    timeoutMs: 250, onUpdate: params => delivered.push(params.update),
+  }), { code: 'TIMEOUT' });
+  assert.equal(rpc.closed, true);
+  assert.ok(delivered.some(u => u.sessionUpdate === 'tool_call_update' && u.status === 'in_progress'),
+    'ignored tool_call_update is still delivered to onUpdate');
+  assert.ok(delivered.some(u => u.sessionUpdate === 'tool_call' && u.toolCallId === undefined),
+    'ignored tool_call without an ID is still delivered to onUpdate');
 });
 
 test('holdPromptIdle pauses only the current prompt and ignores a stale release', posix, async (t) => {

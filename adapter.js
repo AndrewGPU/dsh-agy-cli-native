@@ -589,6 +589,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     const signal = options.signal ? AbortSignal.any([options.signal, consumer.signal]) : consumer.signal;
     let entry;
     let reusable = false;
+    let rejectedToolRequest;
     let settled = false;
     let terminal;
     let streamError;
@@ -701,11 +702,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         } catch (error) {
           checkLive(scoped);
           // select(undefined, ...) rejected this explicit non-empty effort locally,
-          // before any RPC or session mutation. Only a verified, tool-less session
-          // and its committed snapshot may survive; the failed input is not cached.
+          // before any RPC or session mutation. A tool session is retained only
+          // if its captured authority is still live after final bridge cleanup.
           if (!restoring && error?.code === 'AGY_EFFORT_UNAVAILABLE' &&
-              !entry.rpc.closed && !entry.closing && !entry.bridge && !entry.resumableTools &&
-              !settings.tools.length && entry.backend === currentConfig.backend) {
+              !entry.rpc.closed && !entry.closing && !entry.bridge &&
+              (!entry.resumableTools ? !settings.tools.length : request) &&
+              entry.backend === currentConfig.backend) {
+            if (entry.resumableTools) rejectedToolRequest = { options: request.options, context: request.context };
             reusable = true;
             throw error;
           }
@@ -956,8 +959,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             try {
               unbind(entry);
               await retireBridge(entry);
+              if (rejectedToolRequest &&
+                  toolContext.get(rejectedToolRequest.options) !== rejectedToolRequest.context) reusable = false;
             } catch (error) { await close(entry); throw error; }
-            if (!entry.closing && !signal.aborted && !disposed && entry.backend === currentConfig.backend) park(entry);
+            if (reusable && !entry.closing && !signal.aborted && !disposed && entry.backend === currentConfig.backend) park(entry);
             else await close(entry);
           } else await close(entry);
         }

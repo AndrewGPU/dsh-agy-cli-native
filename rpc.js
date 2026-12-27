@@ -261,16 +261,28 @@ export function spawnAgy(_ctx, {
     return cancelled;
   }
 
-  // Only the first valid usage_update, or one whose used value changed, may
-  // extend a prompt's idle clock. Size-only changes are still delivered to
-  // onUpdate but cannot keep a stalled prompt alive.
+  // Only new progress may extend a prompt's idle clock: non-empty text or
+  // thought deltas, a tool_call with a non-empty ID, or a valid usage_update
+  // whose used value changed. Metadata, tool_call_update, empty or non-text
+  // chunks, repeats, and malformed usage are still delivered to onUpdate but
+  // cannot keep a stalled prompt alive. The MCP bridge observes tool_call and
+  // rejects duplicates (closing the prompt) while capping accepted calls at
+  // 256, so RPC does not keep a second set of tool call IDs.
   function refreshesPromptIdle(entry, params) {
-    if (params?.update?.sessionUpdate !== 'usage_update') return true;
-    const { used, size } = params.update;
-    if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(size) || size <= 0 || used > size) return false;
-    if (entry.usageUsed === used) return false;
-    entry.usageUsed = used;
-    return true;
+    const update = params?.update;
+    if (update?.sessionUpdate === 'usage_update') {
+      const { used, size } = update;
+      if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(size) || size <= 0 || used > size) return false;
+      if (entry.usageUsed === used) return false;
+      entry.usageUsed = used;
+      return true;
+    }
+    if (update?.sessionUpdate === 'agent_message_chunk' || update?.sessionUpdate === 'agent_thought_chunk') {
+      return update.content?.type === 'text' &&
+        typeof update.content.text === 'string' && update.content.text.length > 0;
+    }
+    return update?.sessionUpdate === 'tool_call' &&
+      typeof update.toolCallId === 'string' && update.toolCallId.length > 0;
   }
 
   function deliverUpdate(entry, params, sessionId) {

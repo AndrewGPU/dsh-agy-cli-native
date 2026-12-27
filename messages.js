@@ -203,6 +203,7 @@ const markedSource = value => typeof value === 'string' && value.trim() !== '';
 const dispatchedHostForms = new Map([
   ['tool-jobs', 'notice'], ['subagent-settled', 'notice'], ['cua-inputs-released', 'notice'],
   ['agent-message', 'relay'], ['user-question-reply', undefined],
+  ['cordis-host-runner', undefined],
   ['hooks-claude-code', undefined], ['hooks-codex', undefined],
 ]);
 // Exact host-context pairs; these active producers omit the optional form.
@@ -210,6 +211,7 @@ const hostContextForms = new Map([
   ...dispatchedHostForms,
   ['model-selection', 'notice'], ['cua-activity', 'notice'], ['plan-mode', 'notice'], ['action-cards', 'notice'],
   ['repeat-tool-reminder', 'notice'], ['timeline-priority', 'notice'], ['cua-held-inputs', 'notice'],
+  ['tool-goal', 'notice'],
   ['working-directory', undefined], ['user-approval', undefined], ['ptc-mode', undefined],
   ['agent-instructions', 'instructions'], ['skill-invocation', 'instructions'],
   ['skill-catalog', 'catalog'], ['session-reference', 'recall'], ['plugin-reference', 'recall'],
