@@ -396,6 +396,10 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
   const resizeNotices = new Map();
   let remaining = RESULT_LIMIT - 1024; // Reserve the MCP result envelope.
   let images = 0;
+  // Per-result reuse of successful durable image reads. The reader is fixed
+  // lazily on first use; entries retain the target and a complete-ref snapshot.
+  const imageCache = [];
+  let imageReader;
   const unavailable = { type: 'text', text: '[Additional context unavailable: bridge result size limit]' };
   const unavailableSize = Buffer.byteLength(JSON.stringify(unavailable)) + 1;
   async function append(parts, extra) {
@@ -411,19 +415,44 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
         const maxImageBytes = Math.min(IMAGE_LIMIT, Math.floor(Math.max(0, remaining - 128) / 4) * 3);
         if (part.offloaded !== true && ++images <= MAX_RESULT_IMAGES && maxImageBytes > 0) {
           const ref = part.attachment;
-          const attachments = ctx.get?.('attachments');
-          if (string(ref?.attachmentId) && typeof attachments?.readImageRequest === 'function') {
-            try {
-              const image = await attachments.readImageRequest(ref, {
-                width: 2048, height: 2048, maxImageBytes, imageTargetBytes: maxImageBytes,
-              }, signal);
-              signal.throwIfAborted();
-              if (image?.data instanceof Uint8Array && image.data.byteLength > 0 && image.data.byteLength <= maxImageBytes &&
-                  typeof image.mediaType === 'string' && IMAGE_MIME.test(image.mediaType)) {
-                item = { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
-                setImageResizeNotice(resizeNotices, item, ref, image);
+          if (string(ref?.attachmentId)) {
+            if (!imageReader) {
+              const attachments = ctx.get?.('attachments');
+              if (typeof attachments?.readImageRequest === 'function') {
+                imageReader = { attachments, readImageRequest: attachments.readImageRequest };
               }
-            } catch { signal.throwIfAborted(); }
+            }
+            if (imageReader) {
+              const { attachments, readImageRequest } = imageReader;
+              let cached;
+              try {
+                cached = imageCache.find(entry => entry.maxImageBytes === maxImageBytes &&
+                  isDeepStrictEqual(entry.ref, ref));
+              } catch { /* A failed lookup must not discard the original image. */ }
+              if (cached) {
+                signal.throwIfAborted();
+                item = { type: 'image', data: cached.data, mimeType: cached.mimeType };
+                setImageResizeNotice(resizeNotices, item, ref, cached);
+              } else {
+                let snapshot;
+                try { snapshot = structuredClone(ref); } catch { /* Read without caching. */ }
+                try {
+                  const image = await readImageRequest.call(attachments, ref, {
+                    width: 2048, height: 2048, maxImageBytes, imageTargetBytes: maxImageBytes,
+                  }, signal);
+                  signal.throwIfAborted();
+                  if (image?.data instanceof Uint8Array && image.data.byteLength > 0 && image.data.byteLength <= maxImageBytes &&
+                      typeof image.mediaType === 'string' && IMAGE_MIME.test(image.mediaType)) {
+                    item = { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
+                    setImageResizeNotice(resizeNotices, item, ref, image);
+                    if (snapshot !== undefined && isDeepStrictEqual(snapshot, ref)) imageCache.push({
+                      ref: snapshot, maxImageBytes, data: item.data, mimeType: item.mimeType,
+                      width: image.width, height: image.height,
+                    });
+                  }
+                } catch { signal.throwIfAborted(); }
+              }
+            }
           } else if (!ref && string(part.data) && part.data.length <= Math.floor(maxImageBytes / 3) * 4 &&
               part.data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(part.data) &&
               typeof part.mimeType === 'string' && IMAGE_MIME.test(part.mimeType)) {

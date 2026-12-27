@@ -1419,6 +1419,18 @@ test('guards explicit effort failures and cold-restarts safely when restore cann
     assert.match(textOf(prompts.at(-1)), /\[image "new": ACP agent does not accept images\]/);
     assert.match(textOf(prompts.at(-1)), /\[image "old": historical attachment; bytes not replayed\]/);
 
+    const hLong = [user('LOCAL_LONG ' + 'h'.repeat(20_000))];
+    const l1 = await send(hLong, {}, 'effort-local');
+    const rejected = [...hLong, message('assistant', JSON.stringify(l1)), user('rejected-only')];
+    const beforeLocal = await transcript();
+    await assert.rejects(send(rejected, { reasoningEffort: 'ultra' }, 'effort-local'), { code: 'AGY_EFFORT_UNAVAILABLE' });
+    assert.deepEqual(await transcript(), beforeLocal);
+    assert.doesNotThrow(() => process.kill(l1.pid, 0));
+    const l2 = await send(next(hLong, l1), { reasoningEffort: 'max' }, 'effort-local');
+    assert.equal(l2.pid, l1.pid);
+    const latest = (await transcript()).filter(row => row.method === 'session/prompt').at(-1);
+    assert.deepEqual(latest.prompt, [{ type: 'text', text: 'next' }]);
+
     const hTx = [user('restore-transport')];
     const t1 = await send(hTx, { reasoningEffort: 'max' }, 'restore-transport');
     await assert.rejects(send(next(hTx, t1), {}, 'restore-transport'), { code: 'TRANSPORT' });

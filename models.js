@@ -324,12 +324,13 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       }
     }
     if (reasoningEffort !== undefined) {
-      effortRequested = true;
       // Re-check after setting the model: the agent may return different effort options now.
       const option = configEffort(session);
       if (!effortChoices(option).has(reasoningEffort)) {
         throw error('AGY_EFFORT_UNAVAILABLE', 'The requested reasoning effort is not selectable in the local agy CLI session.');
       }
+      // A rejected local option is not a requested effort for later attach checks.
+      effortRequested = true;
       if (option.currentValue !== reasoningEffort) await setConfigOption(option, reasoningEffort, signal, expectedModel);
     }
   }

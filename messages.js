@@ -152,6 +152,18 @@ function promptTooLarge() {
   return Object.assign(new Error(PROMPT_TOO_LARGE_MESSAGE), { code: 'AGY_PROMPT_TOO_LARGE' });
 }
 
+// Charge the real session/prompt JSON-RPC envelope when it exceeds the normal
+// 512-byte reserve; attachment payloads stay out of this text budget.
+function promptEnvelopeBytes(prompt, { sessionId, prefix } = {}) {
+  const frame = Buffer.byteLength(JSON.stringify({
+    jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'session/prompt',
+    params: { sessionId: sessionId ?? '', prompt: [] },
+  }), 'utf8') + 1 - 2; // + newline, - [] already counted by the prompt JSON
+  const prefixBytes = prefix != null && prompt.length
+    ? Buffer.byteLength(JSON.stringify(prefix), 'utf8') + 1 : 0;
+  return Math.max(PROMPT_ENVELOPE_BYTES, frame + prefixBytes);
+}
+
 // Add only optional notices that still fit in the remaining measured budget.
 // Each inserted text block adds one separator plus its own JSON encoding.
 export function withImageResizeNotices(prompt, notices, remaining = Infinity) {
@@ -173,13 +185,13 @@ export function withImageResizeNotices(prompt, notices, remaining = Infinity) {
 }
 
 // Budget the already-rendered ACP blocks, never the caller's DSH message input.
-function budgetPrompt(prompt, hasToolHistory, notices) {
+function budgetPrompt(prompt, hasToolHistory, notices, envelope) {
   const limit = hasToolHistory ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
   // Image and embedded-resource bytes have their own limits. Replace only their
   // base64 payloads while measuring so keys, metadata and JSON syntax are counted.
   const measured = JSON.stringify(prompt.map(block => block.type === 'image' ? { ...block, data: '' }
     : block.type === 'resource' ? { ...block, resource: { ...block.resource, blob: '' } } : block));
-  const bytes = Buffer.byteLength(measured, 'utf8') + PROMPT_ENVELOPE_BYTES;
+  const bytes = Buffer.byteLength(measured, 'utf8') + promptEnvelopeBytes(prompt, envelope);
   if (bytes > limit) throw promptTooLarge();
   return withImageResizeNotices(prompt, notices, limit - bytes);
 }
@@ -272,7 +284,7 @@ function toolUpdateNames(role, blocks, start) {
 
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, {
-  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false, unsentFrom,
+  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false, unsentFrom, envelope,
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
@@ -380,7 +392,7 @@ export async function buildPrompt(messages, {
     }
   }
   return outboundBudget
-    ? budgetPrompt(prompt, hasToolHistory, options.notices)
+    ? budgetPrompt(prompt, hasToolHistory, options.notices, envelope)
     : withImageResizeNotices(prompt, options.notices);
 }
 

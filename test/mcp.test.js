@@ -896,11 +896,21 @@ test('MCP forwards exact PTC deferred contexts only on matched successful top-le
   const ptc = content => ({ role: 'user', source: { kind: 'ptc-mode' }, content });
   const text = value => ({ type: 'text', text: value });
   const reads = [];
-  f.services.attachments = { async readImageRequest(input) {
+  let base = { async readImageRequest(input) {
     reads.push(input);
     return input === imageRef ? { data: Uint8Array.of(1), mediaType: 'image/png', width: 960, height: 600 }
       : { data: Uint8Array.of(2), mediaType: 'image/png', width: 640, height: 480 };
   } };
+  // Simulate Cordis: each lookup yields a fresh proxy and fresh method identity.
+  Object.defineProperty(f.services, 'attachments', { configurable: true, get() {
+    const target = base;
+    return new Proxy(target, { get(object, prop, receiver) {
+      if (prop !== 'readImageRequest') return Reflect.get(object, prop, receiver);
+      return function (...args) { assert.equal(this, receiver); return target.readImageRequest(...args); };
+    } });
+  } });
+  const probe = f.services.attachments;
+  assert.ok(probe !== f.services.attachments && probe.readImageRequest !== probe.readImageRequest);
   f.services.llm = { fileRequestText(input) { assert.deepEqual(input, file); return 'nested file text'; } };
   const call = async (name, additionalContexts, { isError = false, batch = [], other = [], content } = {}) => {
     const outer = content ?? [{ type: 'text', text: isError ? 'outer failed' : 'outer ok' }];
@@ -950,6 +960,23 @@ test('MCP forwards exact PTC deferred contexts only on matched successful top-le
   const filled = await call('run_code', [ptc([text(fill), { type: 'image', attachment: plain, offloaded: true }]), reminder],
     { content: mainContent });
   assert.deepEqual(filled.content.slice(0, control.content.length), control.content);
+  const [, resizeNotice, imageBlock] = control.content;
+  const beforeCopy = reads.length;
+  const duplicated = await call('run_code', [ptc([{ type: 'image', attachment: structuredClone(imageRef) }])], { content: mainContent });
+  assert.equal(reads.length, beforeCopy + 1, 'deep-equal durable refs share one successful image read');
+  assert.deepEqual(duplicated, { content: [text('outer ok'), resizeNotice, imageBlock, resizeNotice, imageBlock] });
+  const changed = { ...structuredClone(imageRef), coordinateSpace: { width: 1000, height: 700 } };
+  const beforeChanged = reads.length;
+  await call('run_code', [ptc([{ type: 'image', attachment: changed }])], { content: mainContent });
+  await call('run_code', [ptc([{ type: 'image', attachment: imageRef }])]);
+  assert.equal(reads.length, beforeChanged + 3, 'changed refs and later calls read again');
+  const reader = base, beforeFlaky = reads.length; let attempts = 0;
+  base = { async readImageRequest(...args) {
+    if (++attempts === 1) throw new Error('transient'); return reader.readImageRequest(...args);
+  } };
+  const flakyResult = await call('run_code', [], { content: [...mainContent, { type: 'image', attachment: imageRef }] });
+  assert.deepEqual(flakyResult.content, [text('outer ok'), text('[Image unavailable in the host tool result]'), resizeNotice, imageBlock]);
+  assert.equal(reads.length, beforeFlaky + 1);
 });
 
 test('MCP forwards only terminal update_goal successes and exact held-input reminders', deadline, async t => {

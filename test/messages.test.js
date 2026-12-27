@@ -727,6 +727,21 @@ test('budgets image and resource metadata, not their separately limited payloads
   await assert.rejects(buildPrompt([user(imageBlock, fileBlock, text('"\n\\中'.repeat(20_000)))], options), { code: 'AGY_PROMPT_TOO_LARGE' });
 });
 
+test('charges escaped session/prompt envelope bytes beyond the 512-byte reserve', async () => {
+  const prefix = text('tool prefix\n');
+  const frame = (sessionId, blocks) => Buffer.byteLength(JSON.stringify({
+    jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'session/prompt',
+    params: { sessionId, prompt: blocks },
+  }), 'utf8') + 1;
+  const escaped = '"\n\\中'.repeat(100);
+  const near = 'x'.repeat(140_000 - frame(escaped, [prefix, text('')]));
+  const options = { outboundBudget: true, envelope: { sessionId: escaped, prefix } };
+  assert.deepEqual(await buildPrompt([user(text(near))], options), [text(near)]);
+  await assert.rejects(buildPrompt([user(text(near + 'x'))], options), { code: 'AGY_PROMPT_TOO_LARGE' });
+  const plain = 'x'.repeat(140_000 - 512 - Buffer.byteLength(JSON.stringify([text('')])));
+  assert.deepEqual(await buildPrompt([user(text(plain))], { outboundBudget: true, envelope: { sessionId: 'normal', prefix } }), [text(plain)]);
+});
+
 test('attachment ref reuse ignores only object key order', () => {
   const imageRef = { ...image.attachment, width: 2, height: 2, originalDimensions: { width: 4, height: 4 } };
   const fileRef = { attachmentId: `sha256:${'d'.repeat(64)}`, name: 'synthetic.bin', bytes: 3 };

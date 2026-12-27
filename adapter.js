@@ -489,7 +489,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   }
 
   async function readCatalog({ backend, catalogTtlMs }, signal, refresh = false) {
-    const cachedTtlMs = cache?.incomplete ? Math.min(30_000, catalogTtlMs) : catalogTtlMs;
+    const cachedTtlMs = cache?.catalog?.incomplete === true ? Math.min(30_000, catalogTtlMs) : catalogTtlMs;
     if (!refresh && cache && performance.now() - cache.loadedAt < cachedTtlMs) return cache.catalog;
     if (!loading) {
       if (!refresh && catalogTtlMs > 0 && catalogFailure &&
@@ -501,13 +501,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       loading = record;
       record.promise = discover(backend, record).then(catalog => {
         checkBackend(backend, record.controller.signal);
-        const incomplete = catalog?.incomplete === true;
-        if (catalog && typeof catalog === 'object') delete catalog.incomplete;
         // An empty discovery is not published and is not retried. A previous
         // catalog, including its original expiry, stays in place.
         if (!Array.isArray(catalog?.models) || catalog.models.length === 0) throw failure('AGY_EMPTY_CATALOG');
         if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0) {
-          cache = { catalog, loadedAt: performance.now(), ...(incomplete && { incomplete: true }) };
+          cache = { catalog, loadedAt: performance.now() };
         }
         return catalog;
       }).catch(error => {
@@ -702,6 +700,15 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           entry.settings = settings;
         } catch (error) {
           checkLive(scoped);
+          // select(undefined, ...) rejected this explicit non-empty effort locally,
+          // before any RPC or session mutation. Only a verified, tool-less session
+          // and its committed snapshot may survive; the failed input is not cached.
+          if (!restoring && error?.code === 'AGY_EFFORT_UNAVAILABLE' &&
+              !entry.rpc.closed && !entry.closing && !entry.bridge && !entry.resumableTools &&
+              !settings.tools.length && entry.backend === currentConfig.backend) {
+            reusable = true;
+            throw error;
+          }
           if (!restoring || entry.rpc.closed || error?.rpcCode === -32800 ||
               !['AGY_CONFIG_REJECTED', 'AGY_EFFORT_UNAVAILABLE', 'RPC_REJECTED'].includes(error?.code)) throw error;
           if (request && toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
@@ -789,12 +796,15 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       }
       ensureRunning(scoped);
       const { sessionId, capabilities } = entry.session;
+      const toolNotice = entry.bridge ? { type: 'text', text:
+        `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` } : undefined;
       let prompt;
       try {
         prompt = await waitFor(buildPrompt(messages.slice(skip), {
           attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
           omitSupersededRuntimeContext: key !== undefined, outboundBudget: true,
           unsentFrom: boundaryHistory ? boundaryHistory.length - skip : undefined,
+          envelope: { sessionId, prefix: toolNotice },
         }), scoped);
       } catch (error) {
         // A verified prefix is still safe to park after a local build failure:
@@ -811,8 +821,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       }
       checkLive(scoped);
       if (!prompt.length) throw failure('AGY_INVALID_REQUEST');
-      if (entry.bridge) prompt.unshift({ type: 'text', text:
-        `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` });
+      if (toolNotice) prompt.unshift(toolNotice);
       bindBridge(entry, request, scoped, sessionId);
       if (skip > 0 && entry.bridge?.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
       scoped.addEventListener('abort', notify, { once: true });
