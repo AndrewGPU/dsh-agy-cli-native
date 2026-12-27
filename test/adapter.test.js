@@ -368,6 +368,20 @@ test('verified incremental batch keeps new real user images current but never re
     assert.match(replayed[3], /\[image "tools": historical attachment; bytes not replayed\]/);
     assert.match(replayed[3], /tool-addition "lookup"; no ACP tool configuration change/);
 
+    const runtimeSession = 'changed-runtime';
+    await collect(stream('', { sessionId: runtimeSession, messages: [old] }));
+    await collect(stream('', { sessionId: runtimeSession, model: 'fake-pro', toolHistory: { changed: true },
+      messages: [...base, photo('dev-runtime'), text('dev-runtime?'),
+        { role: 'developer', content: [{ type: 'tool-addition', toolName: 'lookup' }] },
+        runtime('<system-reminder>after-tool-retry</system-reminder>')] }));
+    const runtimePrompts = (await transcript()).filter(row => row.method === 'session/prompt').slice(-2);
+    assert.equal(runtimePrompts[1].prompt.filter(block => block.type === 'image').length, 1);
+    assert.deepEqual(reads.slice(-2), ['old', 'dev-runtime'], 'runtime batch reads only its current image');
+    const runtimeText = runtimePrompts[1].prompt.map(part => part.text ?? '').join('');
+    assert.match(runtimeText, /\[image "old": historical attachment; bytes not replayed\]/);
+    assert.doesNotMatch(runtimeText, /\[image "dev-runtime": historical attachment; bytes not replayed\]/);
+    assert.match(runtimeText, /after-tool-retry/);
+
     // A bare RequestUserInput and its persisted user share verified history; a mixed new tail stays current.
     const bareContent = [image('bare-image'), { type: 'text', text: 'bare question' }];
     await collect(stream('', { sessionId: 'input-form', messages: [{ role: 'user', content: bareContent }] }));
@@ -1585,8 +1599,10 @@ const fallbackCases = {
   'fallback-mismatch': { methods: ['session/resume'], code: -32603,
     message: 'Failed to read session other-session; retry, or load it with session/load' },
   'fallback-load-fail': { methods: ['session/resume', 'session/load'], code: -32601, loadFails: true },
+  'fallback-load-fail-attachments': { methods: ['session/resume', 'session/load'], code: -32601, loadFails: true },
   'fallback-unconfirmed': { methods: ['session/resume', 'session/load'], code: -32601, attachReply: '{}' },
   'fallback-unlisted': { methods: ['session/resume', 'session/load'], code: -32601, listOnResumeOnly: true },
+  'fallback-unlisted-attachments': { methods: ['session/resume', 'session/load'], code: -32601, listOnResumeOnly: true },
   'fallback-revoked': { methods: ['session/resume'], code: -32601 },
   'fallback-old-answer': { methods: ['session/resume', 'session/load'], code: -32601 },
   'fallback-no-load': { methods: ['session/resume'], code: -32601, noLoad: true },
@@ -1603,7 +1619,7 @@ const replayCases = {
 for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withdrawn-3', 'withdrawn-2-error',
   'peer-close', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift',
   'effort-switch', 'effort-restore', 'effort-reject', 'effort-revoke', 'effort-rebind', 'effort-cancel',
-  'schema-change', 'history-change', 'load-only', 'load-unconfirmed',
+  'schema-change', 'history-change', 'load-only', 'load-unconfirmed', 'load-config-precheck',
   'load-empty', 'load-wrong-user', 'load-old-answer', 'load-image-mismatch',
   ...Object.keys(fallbackCases)]) {
   test({ confirmed: 'MCP resume rotates bridge with equivalent tools and sends only incremental history after tool updates',
@@ -1627,7 +1643,8 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     'effort-rebind': 'MCP local effort rejection closes the tool session when the same-signal capture is replaced',
     'effort-cancel': 'MCP local effort rejection after cancellation closes the tool session',
     'load-only': 'MCP load-only verifies the committed replay and sends only incremental history',
-    'load-unconfirmed': 'unconfirmed MCP load cold-rebuilds once before prompt with complete history',
+    'load-unconfirmed': 'unconfirmed MCP load with attachments fails closed and asks for re-attachment',
+    'load-config-precheck': 'MCP load configuration precheck with attachments fails closed before session/load',
     'load-empty': 'MCP load replay without user or answer evidence cold-rebuilds once with complete history',
     'load-wrong-user': 'MCP load replay with a wrong user prompt cold-rebuilds once with complete history',
     'load-old-answer': 'MCP load replay with an old answer cold-rebuilds once with complete history',
@@ -1637,8 +1654,10 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     'fallback-read': 'MCP resume falls back once to session/load per turn for the CLI exact session read instruction',
     'fallback-mismatch': 'MCP resume does not fall back to session/load for a near-miss -32603 read error',
     'fallback-load-fail': 'MCP fallback load failure cold-rebuilds once with complete history',
+    'fallback-load-fail-attachments': 'MCP fallback load failure with attachments fails closed and asks for re-attachment',
     'fallback-unconfirmed': 'unconfirmed MCP fallback load cold-rebuilds once with complete history',
     'fallback-unlisted': 'MCP fallback load requires a fresh tools/list from its new bridge',
+    'fallback-unlisted-attachments': 'MCP fallback load with attachments requires a fresh tools/list without cold rebuild',
     'fallback-revoked': 'MCP fallback load fails closed when a tool disappears before its fresh bridge binds',
     'fallback-old-answer': 'MCP fallback load with an old replayed answer cold-rebuilds once with complete history',
     'fallback-no-load': 'MCP resume rejection without loadSession support does not try session/load' }[mode], fakeCliTest, async () => {
@@ -1646,17 +1665,21 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     const resumeReject = mode === 'withdrawn-2-error';
     const host = resumeToolHost(withdrawnAt
       ? { name: 'remaining', description: 'fixture', parameters: { type: 'object' } } : undefined);
-    const effortMode = mode.startsWith('effort-');
+    const effortMode = mode.startsWith('effort-') || mode === 'load-config-precheck';
     const loadMode = mode.startsWith('load-');
     const fallbackCase = fallbackCases[mode];
     const replayMode = replayCases[mode] ?? 'first';
     const thirdRound = ['fallback-method', 'fallback-read', 'fallback-method-reuse-missing'].includes(mode);
     const thirdCold = mode === 'fallback-method-reuse-missing';
-    const preRejected = ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
+    const precheck = mode === 'load-config-precheck';
+    const precheckOptions = precheck ? { model: 'fake-pro', reasoningEffort: 'max' } : {};
+    const reattachRequired = ['load-image-mismatch', 'load-unconfirmed', 'load-config-precheck',
+      'fallback-load-fail-attachments', 'fallback-unlisted-attachments'].includes(mode);
+    const preRejected = precheck || ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
     const lateList = mode === 'delayed' || (withdrawnAt > 0 && !resumeReject);
     const awaitList = lateList || resumeReject || mode === 'peer-close';
     const listedNames = withdrawnAt === 2 ? 'remaining' : withdrawnAt === 3 ? 'eligible,remaining' : 'eligible';
-    const expectedEffort = ['effort-switch', 'effort-reject'].includes(mode) ? 'max' : 'high';
+    const expectedEffort = ['effort-switch', 'effort-reject', 'load-config-precheck'].includes(mode) ? 'max' : 'high';
     const initialConfig = mode === 'no-effort-bad'
       ? "[config()[0], { category: 'thought', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }]"
       : mode.startsWith('no-effort') ? '[config()[0]]' : 'config()';
@@ -1671,6 +1694,12 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
         sessionCapabilities: ${loadMode ? '{}' : '{ resume: {} }'},
         ${loadMode || (fallbackCase && !fallbackCase.noLoad) || ['confirmed', 'unconfirmed'].includes(mode) ? 'loadSession: true,' : ''} mcpCapabilities: { http: true },
       } });
+      continue;
+    }
+    if (method === 'session/set_config_option' && ${precheck} &&
+        params.configId === 'thought_level') {
+      effort = params.value;
+      respond({ configOptions: [config()[1]] });
       continue;
     }
     if (method === 'session/new') {
@@ -1775,7 +1804,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       const tools = [structuredClone(host.tool), ...(withdrawnAt ? [structuredClone(host.extra)] : [])];
       const toolHistory = { tools: [{ ...structuredClone(host.tool), name: 'retired' }],
         updates: [{ messageId: 'change', additions: structuredClone(tools) }] };
-      const input = ['unconfirmed', 'load-only', 'load-image-mismatch', 'fallback-method'].includes(mode)
+      const input = reattachRequired || ['unconfirmed', 'load-only', 'fallback-method'].includes(mode)
         ? [{ role: 'user', source: { kind: 'user' }, content: [
           { type: 'image', attachment: { attachmentId: 'old' } },
           ...(mode === 'load-only' ? [{ type: 'file', attachment: { attachmentId: 'empty', bytes: 0 } }] : []),
@@ -1787,6 +1816,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       const first = await collect(stream('alpha', {
         signal: firstSignal, tools, toolHistory, messages: input,
         ...(effortMode ? { model: 'fake-pro', ...(mode === 'effort-restore' ? { reasoningEffort: 'max' } : {}) } : {}),
+        ...precheckOptions,
       }));
       assert.equal(first.find(event => event.type === 'text-delta')?.text, 'visible-one');
       assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'stop' } });
@@ -1811,9 +1841,10 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       if (mode === 'schema-change') next.tools[0].parameters.properties = { query: { type: 'string' } };
       if (mode === 'history-change') next.toolHistory.updates[0].additions[0].parameters.title = 'changed';
       if (mode === 'no-effort') Object.setPrototypeOf(next.tools[0].parameters, null);
-      if (revokeAt || mode === 'load-image-mismatch') {
-        await assert.rejects(collect(stream('beta', { signal: secondSignal, ...next, messages: history })),
-          { code: mode === 'load-image-mismatch' ? 'AGY_LOAD_REATTACH_REQUIRED' : 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
+      if (revokeAt || reattachRequired) {
+        await assert.rejects(collect(stream('beta', { signal: secondSignal, ...next, messages: history,
+          ...precheckOptions })),
+          { code: reattachRequired ? 'AGY_LOAD_REATTACH_REQUIRED' : 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
         const rows = await transcript();
         assert.deepEqual(rows.filter(row => row.method === 'session/resume' || row.method === 'session/load')
           .map(row => row.method), attachMethods, 'failed reattachment must not add attempts');

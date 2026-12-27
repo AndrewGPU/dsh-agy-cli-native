@@ -378,8 +378,10 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     const effortOk = result => allowAbsentEffort
       ? noEffort(result)
       : strictCurrentOption(result, ['thought_level'], ['thought_level', 'thought'], effort);
+    const configFailure = message => method === 'session/load' && binarySent
+      ? replayFailure(message) : error('AGY_CONFIG_REJECTED', message);
     if (!modelOk(session) || !effortOk(session)) {
-      throw error('AGY_CONFIG_REJECTED', 'The current ACP model or reasoning effort is not confirmed.');
+      throw configFailure('The current ACP model or reasoning effort is not confirmed.');
     }
     const expected = method === 'session/load' ? loadSummary : undefined;
     if (method === 'session/load' && !expected) {
@@ -394,9 +396,17 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     } : undefined;
     // session/load replays history before its reply. Only this local
     // accumulator sees those chunks; session/resume installs no subscriber.
-    const reply = await rpc.request(method, { sessionId, ...sessionParams(cwd, mcpServers) }, {
-      signal, ...(onUpdate ? { onUpdate } : {}),
-    });
+    let reply;
+    try {
+      reply = await rpc.request(method, { sessionId, ...sessionParams(cwd, mcpServers) }, {
+        signal, ...(onUpdate ? { onUpdate } : {}),
+      });
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (method !== 'session/load' || !binarySent || err?.name === 'AbortError' ||
+          err?.code === 'ABORT_ERR' || err?.rpcCode === -32800) throw err;
+      throw replayFailure('The local agy CLI session/load could not verify the committed conversation.');
+    }
     signal?.throwIfAborted();
     if (replay) {
       const observed = replay.finish();
@@ -407,9 +417,10 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     if (!reply || typeof reply !== 'object' || Array.isArray(reply) ||
         (Object.hasOwn(reply, 'sessionId') && reply.sessionId !== sessionId) ||
         !modelOk(reply) || !effortOk(reply)) {
-      throw error('AGY_CONFIG_REJECTED', 'The local agy CLI did not confirm the resumed ACP model and reasoning effort.');
+      throw configFailure('The local agy CLI did not confirm the resumed ACP model and reasoning effort.');
     }
     session = { ...session, configOptions: reply.configOptions };
+    return method === 'session/load' && binarySent ? { loadedAttachments: true } : undefined;
   }
 
   async function resume(mcpServers, signal) { return attach(attachMethod, mcpServers, signal); }

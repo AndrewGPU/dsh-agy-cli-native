@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { spawnAgy } from './rpc.js';
-import { buildPrompt, prepareHistory, promptImageTarget, snapshot, snapshotPrepared } from './messages.js';
+import { buildPrompt, prepareHistory, promptImageTarget, snapshot, snapshotPrepared, trailingToolUpdateIndex } from './messages.js';
 import { openSession } from './models.js';
 import { captureToolContext, createBridge } from './mcp.js';
 
@@ -661,9 +661,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const preparedHistory = entry && verifiedOwner ? prepareHistory(messages, entry.previous) : undefined;
       // A trailing pure developer tool update cannot grant reuse (skip stays 0);
       // trim it only to locate the verified unsent boundary for attachments.
-      const boundaryHistory = preparedHistory
-        ?? (entry && verifiedOwner && messages[messages.length - 1]?.role === 'developer'
-          ? prepareHistory(messages.slice(0, -1), entry.previous) : undefined);
+      let boundaryHistory = preparedHistory;
+      if (!boundaryHistory && entry && verifiedOwner) {
+        const trailingUpdate = trailingToolUpdateIndex(messages);
+        if (trailingUpdate >= 0) boundaryHistory = prepareHistory(messages.slice(0, trailingUpdate), entry.previous);
+      }
       let skip = 0;
       let updateEffort = false;
       let resumeTools = false;
@@ -726,14 +728,16 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       if (resumeTools) {
         // Each attempt gets its own authorized bridge; only that bridge's
         // tools/list may confirm the reattachment.
+        let loadedAttachments = false;
         const attach = async run => {
           entry.bridgeTask = createBridge(ctx, toolContext).then(bridge => { entry.bridge = bridge; return bridge; });
           await waitFor(entry.bridgeTask, scoped);
           checkLive(scoped);
           bindBridge(entry, request, scoped);
           if (entry.bridge.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
-          await waitFor(run(entry.bridge.server), scoped);
+          const result = await waitFor(run(entry.bridge.server), scoped);
           checkLive(scoped);
+          loadedAttachments = result?.loadedAttachments === true;
         };
         try {
           try {
@@ -782,7 +786,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.rpcCode === -32800 ||
               error?.code === 'AGY_TOOL_CONTEXT_UNAVAILABLE') throw error;
           if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
-          if (error?.code === 'AGY_LOAD_REPLAY_MISMATCH' && error.binaryAttachments === true) {
+          if (loadedAttachments || (error?.code === 'AGY_LOAD_REPLAY_MISMATCH' && error.binaryAttachments === true)) {
             throw failure('AGY_LOAD_REATTACH_REQUIRED');
           }
           await close(entry);

@@ -35,7 +35,7 @@ export function setImageResizeNotice(notices, block, ref, image) {
   if (notice !== undefined) notices?.set(block, notice);
 }
 
-async function attachmentBlock(block, current, { attachments, capabilities, signal, budget, notices, images }) {
+async function attachmentBlock(block, current, { attachments, capabilities, signal, budget, notices, images, files }) {
   const { attachment: ref, type } = block;
   if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
     throw new TypeError('Expected a durable DSH attachment reference.');
@@ -90,6 +90,21 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
   if (typeof attachments?.readFileStream !== 'function') return note('host file reader unavailable');
   if (!Number.isSafeInteger(ref.bytes) || ref.bytes < 0) throw new TypeError('Invalid DSH file size.');
   if (ref.bytes > maxBytes) return note('file exceeds the prompt attachment budget');
+  const cached = files.get(ref.attachmentId);
+  if (cached && isDeepStrictEqual(cached.ref, ref)) {
+    signal?.throwIfAborted();
+    budget.remaining -= cached.ref.bytes;
+    return {
+      type: 'resource',
+      resource: { ...cached.resource },
+    };
+  }
+  let cachedRef;
+  try {
+    cachedRef = structuredClone(ref);
+  } catch {
+    // Uncloneable refs remain readable, but are not cached.
+  }
   const chunks = [];
   let size = 0;
   for await (const chunk of attachments.readFileStream(ref, signal)) {
@@ -102,13 +117,16 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
   signal?.throwIfAborted();
   if (size !== ref.bytes) throw new TypeError('Host returned incomplete file data.');
   budget.remaining -= size;
+  const resource = {
+    uri: `dsh-attachment:${encodeURIComponent(ref.attachmentId)}`,
+    mimeType: 'application/octet-stream',
+    blob: Buffer.concat(chunks, size).toString('base64'),
+  };
+  // A mutable or non-cloneable ref is still readable, but never gets cached.
+  if (cachedRef && isDeepStrictEqual(cachedRef, ref)) files.set(ref.attachmentId, { ref: cachedRef, resource });
   return {
     type: 'resource',
-    resource: {
-      uri: `dsh-attachment:${encodeURIComponent(ref.attachmentId)}`,
-      mimeType: 'application/octet-stream',
-      blob: Buffer.concat(chunks, size).toString('base64'),
-    },
+    resource,
   };
 }
 
@@ -242,20 +260,27 @@ const isRuntimeContextSnapshot = message => message?.source?.kind === 'runtime-c
   && message.source.form === 'snapshot' && isHostContext(message)
   && message.content.every(block => block.text.trim() !== '');
 
+// Return only a strictly valid trailing tool update, optionally before snapshots.
+export function trailingToolUpdateIndex(messages, end = messages.length) {
+  let index = end - 1;
+  while (index >= 0 && isRuntimeContextSnapshot(messages[index])) {
+    index--;
+  }
+  if (messages[index]?.role !== 'developer') return -1;
+  const content = messages[index].content;
+  if (!Array.isArray(content) || content.length === 0) return -1;
+  for (const block of content) {
+    if ((block?.type !== 'tool-addition' && block?.type !== 'tool-removal') || !validToolName(block.toolName)) return -1;
+  }
+  return index;
+}
+
 // Host context may follow the current user, then one pure developer tool update.
 // A standalone host-dispatched notice can be the request, but never resumes an
 // earlier user's attachments.
 function requestUserIndex(messages, end = messages.length) {
-  let index = end - 1;
-  if (index < 0) return -1;
-  const last = messages[index];
-  if (last?.role === 'developer') {
-    if (!Array.isArray(last.content) || last.content.length === 0) return -1;
-    for (const block of last.content) {
-      if ((block?.type !== 'tool-addition' && block?.type !== 'tool-removal') || !validToolName(block.toolName)) return -1;
-    }
-    index--;
-  } else if (last?.role !== 'user') return -1;
+  const trailingUpdate = trailingToolUpdateIndex(messages, end);
+  let index = (trailingUpdate >= 0 ? trailingUpdate : end) - 1;
   let dispatchedNotice;
   while (index >= 0) {
     const message = messages[index];
@@ -293,17 +318,19 @@ export async function buildPrompt(messages, {
   const plain = messages.length === 1 && current === 0;
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
+  const trailingUpdate = trailingToolUpdateIndex(messages);
   const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT },
-    notices: new Map(), images: new Map() };
+    notices: new Map(), images: new Map(), files: new Map() };
   // Only a validated, still-unsent tail can hold several current real user requests.
   // A positive boundary keeps prior answered history historical during a fallback replay.
   // A trailing developer tool update was already strictly validated by requestUserIndex;
-  // it is only allowed as the final tail item, and holes in the tail are not skipped.
+  // it is allowed at its validated tail position before optional snapshots; holes in
+  // the tail are not skipped.
   let tailValid = Number.isSafeInteger(unsentFrom) && unsentFrom >= 0 && current > unsentFrom;
   for (let index = unsentFrom; tailValid && index < messages.length; index++) {
     const message = messages[index];
     tailValid = isRealUser(message) || isHostContext(message) || isEmptyRetry(message)
-      || (index === messages.length - 1 && message?.role === 'developer');
+      || (index === trailingUpdate && message?.role === 'developer');
   }
   const batch = tailValid;
   // Budget the newest request first; earlier new requests may only use what remains.

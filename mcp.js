@@ -237,11 +237,20 @@ function compactLargeCatalog(tools, wireDelta) {
     }
   }
   const bytes = Buffer.byteLength(JSON.stringify([...tools.values()]));
-  if (Math.max(bytes, bytes + wireDelta) <= CATALOG_COMPACT_BYTES) return;
+  const compact = Math.max(bytes, bytes + wireDelta) > CATALOG_COMPACT_BYTES;
   for (const tool of tools.values()) {
     // A deduped tool must keep its sole, complete top-level description.
-    if (!KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
-    tool.inputSchema = compactSchema(tool.inputSchema);
+    if (compact) {
+      if (!KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
+      tool.inputSchema = compactSchema(tool.inputSchema);
+    }
+    const schema = tool.inputSchema;
+    if (own(schema, 'description') && typeof schema.description === 'string' && /\S/.test(schema.description) &&
+        !/\r?\n[ \t]*\r?\n/.test(schema.description) && tool.description.startsWith(`${schema.description}\n\n`) &&
+        /\S/.test(tool.description.slice(schema.description.length + 2))) {
+      const { description: _dropped, ...rest } = schema;
+      tool.inputSchema = rest;
+    }
   }
 }
 

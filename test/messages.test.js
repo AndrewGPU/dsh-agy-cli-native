@@ -90,6 +90,43 @@ test('reuses bounded image variants only within one prompt and for the same full
   assert.equal(reads, 4, 'cache must not cross requests');
 });
 
+test('reuses complete file refs only within one prompt and preserves resource blocks', async () => {
+  const aRef = { ...file.attachment, name: 'a.bin', metadata: { source: 'first' } };
+  const bRef = { ...aRef, name: 'b.bin', metadata: { source: 'second' } };
+  const a = { ...file, attachment: aRef };
+  const b = { ...file, attachment: bRef };
+  let reads = 0;
+  const options = { capabilities: { embeddedContext: true }, attachments: {
+    async *readFileStream(ref) {
+      reads += 1;
+      yield new Uint8Array(ref.bytes).fill(ref.name === 'a.bin' ? 1 : 2);
+    },
+  } };
+  const prompt = await buildPrompt([user(a, structuredClone(a), b)], options);
+  assert.equal(reads, 2, 'same full file ref should read once; changed ref reads separately');
+  assert.equal(prompt.filter(block => block.type === 'resource').length, 3);
+  assert.notEqual(prompt[0], prompt[1], 'each occurrence keeps an independent resource block');
+  assert.deepEqual(prompt[0], prompt[1]);
+  assert.notEqual(prompt[0].resource, prompt[1].resource);
+  await buildPrompt([user(a)], options);
+  assert.equal(reads, 3, 'file cache must not cross requests');
+});
+
+test('file cache cannot bypass the per-prompt attachment budget', async () => {
+  const large = { type: 'file', attachment: { ...file.attachment, bytes: 2_000_000 } };
+  let reads = 0;
+  const prompt = await buildPrompt([user(...Array(5).fill(large))], {
+    capabilities: { embeddedContext: true },
+    attachments: { async *readFileStream(ref) {
+      reads += 1;
+      yield new Uint8Array(ref.bytes);
+    } },
+  });
+  assert.equal(reads, 1);
+  assert.equal(prompt.filter(block => block.type === 'resource').length, 4);
+  assert.match(prompt.at(-1).text, /file exceeds the prompt attachment budget/);
+});
+
 test('charges every occurrence and revalidates when the budget target shrinks', async () => {
   const large = { ...image, attachment: { ...image.attachment, bytes: 1_600_000 } };
   const targets = [];
@@ -340,6 +377,19 @@ test('only one pure developer tool update may follow the verified previous user'
     await assert.rejects(buildPrompt([first, invalid], options), TypeError);
   }
   assert.equal(reads, 1);
+  reads = 0;
+  const runtime = { role: 'user', content: [text('runtime')], source: { kind: 'runtime-context', form: 'snapshot' } };
+  const retried = await buildPrompt([first, updates, runtime, structuredClone(runtime)], options);
+  assert.equal(reads, 1);
+  assert.equal(retried.filter(block => block.type === 'image').length, 1);
+  assert.match(retried.map(block => block.text ?? '').join(''), /runtime/);
+  reads = 0;
+  await buildPrompt([first, runtime], options);
+  assert.equal(reads, 1);
+  reads = 0;
+  await buildPrompt([first, updates, runtime, updates], options);
+  assert.equal(reads, 0);
+  assert.equal(prefixLength([first, updates, runtime, updates, next], previous), 0);
 });
 
 test('historical tool lists preserve order, escaping, duplicates and run boundaries', async () => {

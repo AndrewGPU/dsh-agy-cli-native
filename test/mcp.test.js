@@ -795,14 +795,24 @@ test('large tool lists compact descriptions only in projection', deadline, async
   assert.deepEqual(await f.call('allowed'), { content: [{ type: 'text', text: 'ok' }] });
 });
 
-test('catalog dedupe is exact, before the budget, and preserves the top-level description', deadline, async t => {
+test('catalog dedupe is exact, preserves safety text, and removes only a complete leading paragraph', deadline, async t => {
   const f = await fixture(t);
+  const safety = 'Lead.\n\nUse this tool only after approval.\n\nNever expose secrets.';
+  const large = `${safety} ${'detail. '.repeat(8192)}`;
   const cases = [
     ['whitespace', 'Keep.', 'Keep. '],
-    ['duplicated under budget', `Lead. ${'detail. '.repeat(4096)}Never expose secrets.`, undefined],
-    ['duplicated over budget', `Lead. ${'detail. '.repeat(8192)}Never expose secrets.`, undefined],
+    ['single line', 'Lead. Extra.', 'Lead.'],
+    ['near match', 'Lead.\n\nExtra.', 'Lead'],
+    ['blank schema', 'Lead.\n\nExtra.', '   '],
+    ['non-string schema', 'Lead.\n\nExtra.', null],
+    ['non-independent schema', 'Lead.\n\nInner.\n\nExtra.', 'Lead.\n\nInner.'],
+    ['leading paragraph under budget', safety, 'Lead.', true],
+    ['duplicated under budget', `Lead. ${'detail. '.repeat(4096)}Never expose secrets.`, undefined, true],
+    ['duplicated over budget', large, undefined, true, true],
+    ['leading paragraph over budget', large, 'Lead.', true, true, safety],
+    ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, true, safety],
   ];
-  for (const [label, description, schemaDescription] of cases) {
+  for (const [label, description, schemaDescription, dropSchema = false, compact = false, expectedDescription = description] of cases) {
     f.allowed.description = description;
     f.allowed.parameters = { type: 'object', ...(schemaDescription === undefined ? { description } : { description: schemaDescription }),
       properties: { field: { type: 'string', description: 'field info', minLength: 1 } } };
@@ -811,11 +821,10 @@ test('catalog dedupe is exact, before the budget, and preserves the top-level de
     await f.assemble();
     assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
     const [listed] = (await f.request('tools/list')).tools;
-    const compact = label === 'duplicated over budget';
-    assert.equal(listed.description, description, label);
+    assert.equal(listed.description, expectedDescription, label);
     assert.deepEqual(listed.inputSchema, {
       type: 'object',
-      ...(label === 'whitespace' ? { description: schemaDescription } : {}),
+      ...(schemaDescription !== undefined && !dropSchema ? { description: schemaDescription } : {}),
       properties: { field: { type: 'string', ...(compact ? {} : { description: 'field info' }), minLength: 1 } },
     }, label);
     assert.equal(f.allowed.description, description, label);
