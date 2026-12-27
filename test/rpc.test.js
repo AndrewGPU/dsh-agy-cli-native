@@ -232,35 +232,67 @@ test('close terminates lingering same-group descendants without harming other gr
   assert.doesNotThrow(() => process.kill(outsider.pid, 0));
 });
 
-test('prompt idle timer refreshes on session/update deltas and still times out once idle', { timeout: 5000 }, async (t) => {
-  const rpc = spawnAgy({}, {
-    binary: process.execPath,
-    args: ['-e', `
-      const { createInterface } = require('node:readline');
-      const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n');
-      createInterface({ input: process.stdin }).on('line', line => {
-        const { id, method, params } = JSON.parse(line);
-        if (method !== 'session/prompt') return send({ id, result: {} });
-        let count = 0;
-        const iv = setInterval(() => {
-          send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } } } });
-          if (++count === 4) {
-            clearInterval(iv);
-            if (params.sessionId === 'keepalive') send({ id, result: { ok: true, count } });
-          }
-        }, 50);
-      });
-    `],
-  });
+const invalidUsage = [[101, 100], [-1, 100], [1.5, 100], ['1', 100], [1, 0], [1, 100.5]];
+
+function idlePeer(t) {
+  const rpc = spawnAgy({}, { binary: process.execPath, args: ['-e', `
+    const { createInterface } = require('node:readline');
+    const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\\n');
+    const invalid = ${JSON.stringify(invalidUsage)};
+    createInterface({ input: process.stdin }).on('line', line => {
+      const { id, method, params } = JSON.parse(line);
+      if (method !== 'session/prompt') { if (id !== undefined) send({ id, result: {} }); return; }
+      const mode = params.sessionId;
+      let count = 0;
+      const update = u => send({ method: 'session/update', params: { sessionId: mode, update: u } });
+      const usage = (used, size) => update({ sessionUpdate: 'usage_update', used, size });
+      if (mode === 'usage-idle') setTimeout(() => send({ id, result: { late: true } }), 1600);
+      const iv = setInterval(() => {
+        count++;
+        if (mode === 'keepalive') {
+          update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } });
+          if (count === 8) { clearInterval(iv); send({ id, result: { ok: true, count } }); }
+        } else if (mode === 'usage-change') {
+          if (count === 5) usage(5, 100);
+          if (count === 10) usage(6, 100);
+          if (count === 15) { clearInterval(iv); send({ id, result: { ok: true } }); }
+        } else if (mode === 'stall-after-deltas') {
+          if (count <= 4) update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'x' } });
+          else clearInterval(iv);
+        } else if (count % 2) usage(10, 100 + ((count >> 1) % 2));
+        else usage(...invalid[((count >> 1) - 1) % invalid.length]);
+      }, 50);
+    });
+  `] });
   t.after(() => rpc.close());
+  return rpc;
+}
+
+test('prompt idle timer refreshes on text and changed usage but not repeated or malformed usage', { timeout: 8000 }, async (t) => {
+  const rpc = idlePeer(t);
   await rpc.request('test/barrier'); // Exclude Node startup time from the short timeout.
-  const updates = [];
+  const text = [];
   assert.deepEqual(await rpc.request('session/prompt', { sessionId: 'keepalive' }, {
-    timeoutMs: 120, onUpdate: p => updates.push(p),
-  }), { ok: true, count: 4 });
-  assert.equal(updates.length, 4);
-  await assert.rejects(rpc.request('session/prompt', { sessionId: 'stall-after-deltas' }, { timeoutMs: 120 }), { code: 'TIMEOUT' });
+    timeoutMs: 250, onUpdate: p => text.push(p),
+  }), { ok: true, count: 8 });
+  assert.equal(text.length, 8);
+  const usage = [];
+  assert.deepEqual(await rpc.request('session/prompt', { sessionId: 'usage-change' }, {
+    timeoutMs: 400, onUpdate: p => usage.push(p),
+  }), { ok: true });
+  assert.deepEqual(usage.map(p => [p.update.used, p.update.size]), [[5, 100], [6, 100]]);
+  await assert.rejects(rpc.request('session/prompt', { sessionId: 'stall-after-deltas' }, { timeoutMs: 250 }), { code: 'TIMEOUT' });
   assert.equal(rpc.closed, true);
+
+  const idle = idlePeer(t); await idle.request('test/barrier');
+  const seen = [];
+  await assert.rejects(idle.request('session/prompt', { sessionId: 'usage-idle' }, {
+    timeoutMs: 650, onUpdate: p => seen.push(p),
+  }), { code: 'TIMEOUT' });
+  assert.equal(idle.closed, true);
+  assert.ok(seen.some(p => p.update.used === 10 && p.update.size === 100)
+    && seen.some(p => p.update.used === 10 && p.update.size === 101)
+    && seen.some(p => invalidUsage.some(([used, size]) => p.update.used === used && p.update.size === size)));
 });
 
 test('holdPromptIdle pauses only the current prompt and ignores a stale release', posix, async (t) => {

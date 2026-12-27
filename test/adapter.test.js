@@ -407,6 +407,70 @@ test('verified incremental batch keeps new real user images current but never re
   }, ctx, { trace: true });
 });
 
+for (const { name, failure, reused, tool = false, withdraw = false } of [
+  { name: 'no-tool EIO', failure: 'EIO', reused: true },
+  { name: 'no-tool AbortError', failure: 'AbortError', reused: false },
+  { name: 'tool EIO', failure: 'EIO', reused: true, tool: true },
+  { name: 'tool withdrawn EIO', failure: 'EIO', reused: false, tool: true, withdraw: true },
+]) {
+  test(`verified input read failure: ${name}`, fakeCliTest, async () => {
+    const host = resumeToolHost(), toolGet = host.services.tools.get, tools = tool ? [host.tool] : undefined;
+    const reads = []; let fail = true;
+    const attachments = { async readImageRequest({ attachmentId }) {
+      reads.push(attachmentId);
+      if (attachmentId === 'fresh' && fail) {
+        fail = false;
+        if (withdraw) host.services.tools.get = () => undefined;
+        throw Object.assign(new Error('fixture read failure'),
+          failure === 'AbortError' ? { name: 'AbortError' } : { code: 'EIO' });
+      }
+      return { data: Uint8Array.of(attachmentId === 'old' ? 1 : 2), mediaType: 'image/png' };
+    } };
+    const baseGet = host.ctx.get; host.ctx.get = key => key === 'attachments' ? attachments : baseGet(key);
+    const h = content => ({ role: 'user', source: { kind: 'user' }, content });
+    const old = h([{ type: 'image', attachment: { attachmentId: 'old', name: 'old' } },
+      { type: 'text', text: 'OLD ' + 'x'.repeat(8192) }]);
+    const fresh = h([{ type: 'image', attachment: { attachmentId: 'fresh' } }, { type: 'text', text: 'NEW' }]);
+    const messages = [old, message('assistant', 'reply'), fresh];
+    await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: {
+      promptCapabilities: { image: true }, sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } }); continue; }
+    if (method === 'session/resume') {
+      const server = params.mcpServers[0], headers = { 'content-type': 'application/json' };
+      for (const header of server.headers) headers[header.name] = header.value;
+      const listed = await fetch(server.url, { method: 'POST', headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
+      if (listed.status !== 200 || (await listed.json()).result?.tools?.[0]?.name !== 'eligible')
+        throw new Error('resume tool discovery failed');
+      respond({ configOptions: config() }); continue;
+    }
+    if (method === 'session/prompt') { chunk('message', 'reply'); respond({ stopReason: 'end_turn' }); }`,
+    async ({ stream, transcript }) => {
+      const run = async messages => {
+        const signal = new AbortController().signal;
+        await host.bind(signal);
+        return collect(stream('', { signal, messages, ...(tools ? { tools } : {}) }));
+      };
+      await run([old]);
+      const before = (await transcript()).filter(row => row.method === 'session/prompt').length;
+      await assert.rejects(run(messages), { code: failure === 'AbortError' ? 'ABORTED' : 'AGY_FAILED' });
+      assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, before,
+        'failed input must not send a prompt');
+      host.services.tools.get = toolGet;
+      assert.equal((await run(messages)).find(event => event.type === 'text-delta')?.text, 'reply');
+      const rows = await transcript(), prompts = rows.filter(row => row.method === 'session/prompt');
+      assert.equal(prompts.length, 2); assert.equal(prompts[1].pid === prompts[0].pid, reused);
+      assert.equal(rows.filter(row => row.method === 'session/new').length, reused ? 1 : 2);
+      assert.deepEqual(reads, ['old', 'fresh', 'fresh']);
+      assert.deepEqual(prompts[1].prompt.filter(part => part.type === 'image'),
+        [{ type: 'image', mimeType: 'image/png', data: 'Ag==' }]);
+      const text = prompts[1].prompt.map(part => part.text ?? '').join('');
+      assert.match(text, /NEW/); assert.equal(text.includes('Only use tools from MCP server '), tool);
+      if (reused) assert.doesNotMatch(text, /OLD |\[Past user\]|historical attachment/);
+      else assert.match(text, /\[Past user\][\s\S]*OLD /);
+    }, host.ctx, { trace: true, maxProcesses: 1 });
+  });
+}
+
 test('tool-less continuation verifies the same captured owner for batch images without reusing tools', fakeCliTest, async () => {
   const host = resumeToolHost();
   const human = content => ({ role: 'user', source: { kind: 'user' }, content });

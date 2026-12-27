@@ -797,10 +797,16 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           unsentFrom: boundaryHistory ? boundaryHistory.length - skip : undefined,
         }), scoped);
       } catch (error) {
-        // The rejected input was never sent. Only a verified continuation whose
-        // live session (and any tool catalog) is still valid may stay reusable.
-        if (error?.code === 'AGY_PROMPT_TOO_LARGE' && skip > 0 && !entry.rpc.closed &&
-            !scoped.aborted && (!entry.bridge || entry.bridge.listed)) reusable = true;
+        // A verified prefix is still safe to park after a local build failure:
+        // nothing was dispatched, and the failed input is not cached or committed.
+        const code = safeFailure(error, scoped).code;
+        let keep = skip > 0 && (code === 'AGY_FAILED' || code === 'AGY_PROMPT_TOO_LARGE') &&
+          !entry.rpc.closed && (!entry.bridge || entry.bridge.listed);
+        if (keep && entry.bridge) {
+          try { bindBridge(entry, request, scoped, sessionId); keep = entry.bridge.listed; }
+          catch { keep = false; }
+        }
+        if (keep) reusable = true;
         throw error;
       }
       checkLive(scoped);

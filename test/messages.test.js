@@ -125,6 +125,9 @@ test('unsentFrom activates only real users in a verified tail, budgeting the las
   reads.length = 0;
   await buildPrompt(messages.slice(2), { ...options, unsentFrom: 0 });
   assert.deepEqual(reads, ['current', 'earlier', 'tail-file']);
+  reads.length = 0;
+  await buildPrompt([...messages, { role: 'user', content: [], source: { kind: 'retry', rpcId: 'r1' } }], options);
+  assert.deepEqual(reads, ['current', 'earlier', 'tail-file']);
 });
 
 test('retains prompt text when the host cannot fit an image into the remaining byte budget', async () => {
@@ -470,6 +473,12 @@ test('host context tail keeps the adjacent user current without reviving older a
   const actionNotice = noticeFor('action-cards', '[action card: approve]');
   const cuaNotice = noticeFor('cua-activity', '[computer use activity update]');
   const dispatched = ['tool-jobs', 'subagent-settled', 'cua-inputs-released'].map(kind => noticeFor(kind, `[${kind}]`));
+  dispatched.push(
+    { role: 'user', content: [text('relayed task')], source: { kind: 'agent-message', form: 'relay', senderSessionId: 'child' } },
+    { role: 'user', content: [text('answered question')], source: { kind: 'user-question-reply', callId: 'q1', outcome: 'answered' } },
+    { role: 'user', content: [text('Claude hook context')], source: { kind: 'hooks-claude-code' } },
+    { role: 'user', content: [text('Codex hook context')], source: { kind: 'hooks-codex' } },
+  );
   const optional = ['repeat-tool-reminder', 'timeline-priority', 'cua-held-inputs']
     .map(kind => noticeFor(kind, `[${kind}]`));
   const formless = ['working-directory', 'user-approval', 'ptc-mode'].map(kind => ({ ...user(text(`[${kind}]`)), source: { kind } }));
@@ -540,12 +549,19 @@ test('host context tail keeps the adjacent user current without reviving older a
     assert.equal(prefixLength([...answered, pure], prior), dispatched.includes(pure) ? answered.length : 0);
     assert.equal(prefixLength([...answered, user(text('next')), pure], prior), answered.length);
   }
+  for (const kind of ['agent-message', 'user-question-reply']) {
+    assert.equal(snapshot([context(kind, 'snapshot', '<system-reminder>snapshot</system-reminder>')], 'answer'), undefined);
+  }
   assert.equal(prefixLength([...answered, user(text('next')), updates], prior), 0);
 
   for (const blocker of [
     user(text('<system-reminder>runtime</system-reminder>')),
     { role: 'user', content: [text('plain notice')], source: { kind: 'agent-message', form: 'notice' } },
+    { role: 'user', content: [text('relay without form')], source: { kind: 'agent-message' } },
+    { role: 'user', content: [text('reply notice')], source: { kind: 'user-question-reply', form: 'notice' } },
+    { role: 'user', content: [text('reply relay')], source: { kind: 'user-question-reply', form: 'relay' } },
     { role: 'user', content: [text('hook notice')], source: { kind: 'webhook', form: 'notice' } },
+    { role: 'user', content: [text('Claude hook notice')], source: { kind: 'hooks-claude-code', form: 'notice' } },
     { role: 'user', content: [text('real user')], source: { kind: 'user' } },
     { role: 'user', content: [text('unknown')], source: { kind: 'unknown' } },
     { role: 'user', content: [text('wrong form')], source: { kind: 'working-directory', form: null } },
@@ -557,6 +573,8 @@ test('host context tail keeps the adjacent user current without reviving older a
     { role: 'user', content: [text('mixed'), other], source: { kind: 'cua-activity', form: 'notice' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'user-approval' } },
     { role: 'user', content: [text('mixed'), other], source: { kind: 'ptc-mode' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'agent-message', form: 'relay' } },
+    { role: 'user', content: [text('mixed'), other], source: { kind: 'user-question-reply' } },
     { role: 'user', content: [text('user snapshot')], source: { kind: 'user', form: 'snapshot' } },
     { role: 'user', content: [text('blank source')], source: { kind: '   ', form: 'snapshot' } },
     { role: 'user', content: [text('')], source: { kind: 'runtime-context', form: 'snapshot' } },
@@ -570,6 +588,50 @@ test('host context tail keeps the adjacent user current without reviving older a
     await buildPrompt([current, blocker], options);
     assert.deepEqual(reads, blocker.content.some(block => block === other) ? [other.attachment.attachmentId] : []);
   }
+});
+
+test('empty retry markers keep the attached user current, render nothing, and stay in the fingerprint', async () => {
+  const realUser = (...content) => ({ role: 'user', content, source: { kind: 'user' } });
+  const retry = { role: 'user', content: [], source: { kind: 'retry', rpcId: 'continue-1' } };
+  const approval = { role: 'user', content: [text('[approval context]')], source: { kind: 'user-approval' } };
+  const current = realUser(image, text('see this'));
+  const assistant = { role: 'assistant', content: [text('answer')] };
+  const tool = { role: 'tool', toolCallId: 'call-1', content: [text('tool result')] };
+  const reads = [];
+  const options = { capabilities: { image: true }, attachments: { async readImageRequest(ref) {
+    reads.push(ref.attachmentId); return { data: Uint8Array.of(9), mediaType: 'image/png' };
+  } } };
+  const render = async messages => {
+    reads.length = 0;
+    return (await buildPrompt(messages, options)).map(block => block.text ?? '').join('\n');
+  };
+  for (const messages of [[current, retry], [current, retry, retry], [current, retry, approval, retry]]) {
+    const joined = await render(messages);
+    assert.deepEqual(reads, [image.attachment.attachmentId]);
+    assert.equal(joined.split('[Current user]').length - 1, 1);
+    assert.equal(joined.split('[Host context]').length - 1, messages.filter(message => message === approval).length);
+    assert.equal(/\[Past user\]|historical attachment/.test(joined), false);
+  }
+  for (const messages of [[current, assistant, retry], [current, tool, retry]]) {
+    const joined = await render(messages);
+    assert.deepEqual(reads, []);
+    assert.match(joined, /historical attachment; bytes not replayed/);
+    assert.equal(snapshot(messages, 'next'), undefined);
+  }
+  assert.deepEqual(await buildPrompt([retry], options), []); assert.equal(snapshot([retry], 'answer'), undefined);
+  const wrongForm = { role: 'user', content: [], source: { kind: 'retry', form: 'notice' } };
+  assert.match(await render([current, wrongForm, retry]), /\[Past user\][\s\S]*historical attachment/);
+  assert.deepEqual(reads, []);
+  assert.match(await render([current, { role: 'user', content: [text('retry body')], source: { kind: 'retry' } }]), /\[Current user\]\nretry body/);
+  assert.deepEqual(reads, []);
+  assert.equal(snapshot([current, { role: 'assistant', content: [], source: { kind: 'retry' } }], 'next'), undefined);
+  const withRetry = snapshot([current, retry], 'answer');
+  assert.ok(withRetry);
+  assert.notEqual(withRetry.input, snapshot([current], 'answer').input);
+  assert.equal(prefixLength([current, retry, assistant, user(text('next'))], withRetry), 3);
+  assert.equal(prefixLength([current, wrongForm, assistant, user(text('next'))], withRetry), 0);
+  assert.equal(prefixLength([current, assistant, user(text('next'))], withRetry), 0);
+  assert.equal(snapshot([current, { ...retry, source: { ...retry.source, rpcId: 'other' } }], 'answer').input, withRetry.input);
 });
 
 test('preserves the middle of a long historical tool result when the prompt fits the budget', async () => {

@@ -367,6 +367,26 @@ function noticeText(message, goalTag, successfulTool) {
       !part.text.endsWith(`</${goalTag}>`))) return;
   return part.text;
 }
+
+function ptcModeContent(message, successfulTool) {
+  if ((successfulTool !== 'run_code' && successfulTool !== 'cua_run_code') ||
+      message?.role !== 'user' || !record(message.source) ||
+      message.source.kind !== 'ptc-mode' || message.source.form !== undefined ||
+      !Array.isArray(message.content) || message.content.length === 0) return;
+  let hasImage = false;
+  for (const part of message.content) {
+    if (part?.type === 'text') {
+      if (typeof part.text !== 'string') return;
+    } else if (part?.type === 'image') {
+      if (!record(part.attachment) || !string(part.attachment.attachmentId)) return;
+      hasImage = true;
+    } else if (part?.type === 'file') {
+      if (!validFileRef(part.attachment)) return;
+    } else return;
+  }
+  return hasImage ? message.content : undefined;
+}
+
 async function modelContent(result, ctx, signal, goalTag, toolName) {
   // This is the authoritative ToolExecutionResult, not ToolResultMessage
   // (the latter has an optional error flag in history).
@@ -376,58 +396,71 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
   const resizeNotices = new Map();
   let remaining = RESULT_LIMIT - 1024; // Reserve the MCP result envelope.
   let images = 0;
-  for (const part of result.content) {
-    signal.throwIfAborted();
-    let item;
-    if (part?.type === 'text' && typeof part.text === 'string') {
-      const text = TERMINAL_TOOL_NAMES.has(toolName) ? cleanToolText(part.text) : part.text;
-      const value = Buffer.byteLength(text, 'utf8') > remaining ? foldToolText(text) : text;
-      if (failed && !value) continue;
-      if (value.length > remaining) return failure('The host tool result exceeds the bridge limit.');
-      item = { type: 'text', text: value };
-    } else if (!failed && part?.type === 'image') {
-      const maxImageBytes = Math.min(IMAGE_LIMIT, Math.floor(Math.max(0, remaining - 128) / 4) * 3);
-      if (part.offloaded !== true && ++images <= MAX_RESULT_IMAGES && maxImageBytes > 0) {
-        const ref = part.attachment;
-        const attachments = ctx.get?.('attachments');
-        if (string(ref?.attachmentId) && typeof attachments?.readImageRequest === 'function') {
-          try {
-            const image = await attachments.readImageRequest(ref, {
-              width: 2048, height: 2048, maxImageBytes, imageTargetBytes: maxImageBytes,
-            }, signal);
+  const unavailable = { type: 'text', text: '[Additional context unavailable: bridge result size limit]' };
+  const unavailableSize = Buffer.byteLength(JSON.stringify(unavailable)) + 1;
+  async function append(parts, extra) {
+    for (const part of parts) {
+      signal.throwIfAborted();
+      let item;
+      if (part?.type === 'text' && typeof part.text === 'string') {
+        const text = TERMINAL_TOOL_NAMES.has(toolName) ? cleanToolText(part.text) : part.text;
+        const value = Buffer.byteLength(text, 'utf8') > remaining ? foldToolText(text) : text;
+        if (failed && !value) continue;
+        item = { type: 'text', text: value };
+      } else if (!failed && part?.type === 'image') {
+        const maxImageBytes = Math.min(IMAGE_LIMIT, Math.floor(Math.max(0, remaining - 128) / 4) * 3);
+        if (part.offloaded !== true && ++images <= MAX_RESULT_IMAGES && maxImageBytes > 0) {
+          const ref = part.attachment;
+          const attachments = ctx.get?.('attachments');
+          if (string(ref?.attachmentId) && typeof attachments?.readImageRequest === 'function') {
+            try {
+              const image = await attachments.readImageRequest(ref, {
+                width: 2048, height: 2048, maxImageBytes, imageTargetBytes: maxImageBytes,
+              }, signal);
+              signal.throwIfAborted();
+              if (image?.data instanceof Uint8Array && image.data.byteLength > 0 && image.data.byteLength <= maxImageBytes &&
+                  typeof image.mediaType === 'string' && IMAGE_MIME.test(image.mediaType)) {
+                item = { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
+                setImageResizeNotice(resizeNotices, item, ref, image);
+              }
+            } catch { signal.throwIfAborted(); }
+          } else if (!ref && string(part.data) && part.data.length <= Math.floor(maxImageBytes / 3) * 4 &&
+              part.data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(part.data) &&
+              typeof part.mimeType === 'string' && IMAGE_MIME.test(part.mimeType)) {
+            item = { type: 'image', data: part.data, mimeType: part.mimeType };
+          }
+        }
+        item ??= { type: 'text', text: '[Image unavailable in the host tool result]' };
+      } else if (!failed && part?.type === 'file') {
+        let text;
+        try {
+          const ref = part.attachment;
+          if (part.offloaded !== true && validFileRef(ref)) {
+            const llm = ctx.get?.('llm');
+            const value = typeof llm?.fileRequestText === 'function' ? llm.fileRequestText(ref) : undefined;
             signal.throwIfAborted();
-            if (image?.data instanceof Uint8Array && image.data.byteLength > 0 && image.data.byteLength <= maxImageBytes &&
-                typeof image.mediaType === 'string' && IMAGE_MIME.test(image.mediaType)) {
-              item = { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
-              setImageResizeNotice(resizeNotices, item, ref, image);
-            }
-          } catch { signal.throwIfAborted(); }
-        } else if (!ref && string(part.data) && part.data.length <= Math.floor(maxImageBytes / 3) * 4 &&
-            part.data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(part.data) &&
-            typeof part.mimeType === 'string' && IMAGE_MIME.test(part.mimeType)) {
-          item = { type: 'image', data: part.data, mimeType: part.mimeType };
-        }
+            if (string(value) && value.trim()) text = value;
+          }
+        } catch { signal.throwIfAborted(); }
+        item = { type: 'text', text: text ?? '[File unavailable in the host tool result]' };
       }
-      item ??= { type: 'text', text: '[Image unavailable in the host tool result]' };
-    } else if (!failed && part?.type === 'file') {
-      let text;
-      try {
-        const ref = part.attachment;
-        if (part.offloaded !== true && validFileRef(ref)) {
-          const llm = ctx.get?.('llm');
-          const value = typeof llm?.fileRequestText === 'function' ? llm.fileRequestText(ref) : undefined;
-          signal.throwIfAborted();
-          if (string(value) && value.trim()) text = value;
+      if (!item) continue;
+      if (extra && item.type === 'text' && !item.text) continue;
+      const size = Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (size > remaining) {
+        if (!extra) return false;
+        if (unavailableSize <= remaining) {
+          remaining -= unavailableSize;
+          content.push({ ...unavailable });
         }
-      } catch { signal.throwIfAborted(); }
-      item = { type: 'text', text: text ?? '[File unavailable in the host tool result]' };
-    }
-    if (item) {
-      remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
-      if (remaining < 0) return failure('The host tool result exceeds the bridge limit.');
+        continue;
+      }
+      remaining -= size;
       content.push(item);
     }
+    return true;
   }
+  if (!await append(result.content, false)) return failure('The host tool result exceeds the bridge limit.');
   if (failed && !content.length) {
     const [item] = failure().content;
     remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
@@ -449,6 +482,19 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
     remaining -= size;
     content.push(item);
   }
+  // Reserve already-fitted primary image hints before PTC can consume the remaining budget.
+  let resizeReserve = 0;
+  for (const text of resizeNotices.values()) {
+    const size = 1 + Buffer.byteLength(JSON.stringify({ type: 'text', text }), 'utf8');
+    if (size <= remaining - resizeReserve) resizeReserve += size;
+  }
+  remaining -= resizeReserve;
+  for (const notice of notices) {
+    signal.throwIfAborted();
+    const ptc = ptcModeContent(notice, failed ? undefined : toolName);
+    if (ptc) await append(ptc, true);
+  }
+  remaining += resizeReserve;
   // Optional notices are settled only from space left after all original
   // tool content and notices; they never displace or fail those items.
   return failed
@@ -631,6 +677,14 @@ export async function createBridge(ctx, toolContext) {
     current.listed = current.confirmed.size > 0;
   }
 
+  function cancelCall(current, requestId) {
+    if (!live(current)) return;
+    const key = requestKey(requestId);
+    const calls = [...current.seen.values()].filter(pending => pending.requestKey === key && pending.inflight &&
+      !pending.cancelAmbiguous);
+    if (calls.length === 1) calls[0].inflight.abort();
+  }
+
   function waitListed(timeoutMs) {
     const current = lease;
     if (!current || closing || current.withdrawn || !live(current)) return Promise.resolve(false);
@@ -742,7 +796,7 @@ export async function createBridge(ctx, toolContext) {
     }
   }
 
-  async function call(current, grantSequence, params, requestSignal) {
+  async function call(current, grantSequence, requestId, params, requestSignal) {
     if (!record(params) || !string(params.name) ||
         (own(params, 'arguments') && !record(params.arguments))) return error(-32602, 'Invalid tool call');
     const tool = current?.wireTools.get(wirePrefix + params.name);
@@ -766,6 +820,13 @@ export async function createBridge(ctx, toolContext) {
     const active = registry => !signal.aborted && !pending.finished && live(current) &&
       available(current, tool.name, registry);
     const id = randomUUID();
+    pending.requestKey = requestKey(requestId);
+    for (const other of current.seen.values()) {
+      if (other !== pending && other.requestKey === pending.requestKey && other.inflight) {
+        other.cancelAmbiguous = true;
+        pending.cancelAmbiguous = true;
+      }
+    }
     let release;
     try {
       const batch = await agents.withInitiator(agent, async () => {
@@ -791,6 +852,8 @@ export async function createBridge(ctx, toolContext) {
     } finally {
       if (typeof release === 'function') release();
       pending.inflight = undefined;
+      delete pending.requestKey;
+      delete pending.cancelAmbiguous;
     }
   }
 
@@ -832,6 +895,7 @@ export async function createBridge(ctx, toolContext) {
       if (message.method === 'notifications/cancelled' && record(message.params) &&
           (typeof message.params.requestId === 'string' || Number.isSafeInteger(message.params.requestId))) {
         cancelPreload(current, message.params.requestId, preload);
+        if (!preload) cancelCall(current, message.params.requestId);
         return send(res, 202);
       }
       return reject(400);
@@ -864,7 +928,7 @@ export async function createBridge(ctx, toolContext) {
           reply = { result: { tools } };
           break;
         }
-        case 'tools/call': reply = await call(current, grantSequence, params, requestSignal); break;
+        case 'tools/call': reply = await call(current, grantSequence, id, params, requestSignal); break;
         default: reply = error(-32601, 'Method not found');
       }
     } catch {

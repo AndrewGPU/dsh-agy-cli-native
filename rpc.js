@@ -261,9 +261,21 @@ export function spawnAgy(_ctx, {
     return cancelled;
   }
 
+  // Only the first valid usage_update, or one whose used value changed, may
+  // extend a prompt's idle clock. Size-only changes are still delivered to
+  // onUpdate but cannot keep a stalled prompt alive.
+  function refreshesPromptIdle(entry, params) {
+    if (params?.update?.sessionUpdate !== 'usage_update') return true;
+    const { used, size } = params.update;
+    if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(size) || size <= 0 || used > size) return false;
+    if (entry.usageUsed === used) return false;
+    entry.usageUsed = used;
+    return true;
+  }
+
   function deliverUpdate(entry, params, sessionId) {
     if (!pending.has(entry.id) || entry.sessionId !== sessionId) return;
-    if (entry === prompt) arm(entry);
+    if (entry === prompt && refreshesPromptIdle(entry, params)) arm(entry);
     const { onUpdate } = entry;
     if (typeof onUpdate !== 'function') return;
     try {

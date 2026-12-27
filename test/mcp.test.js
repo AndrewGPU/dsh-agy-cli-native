@@ -496,6 +496,53 @@ test('MCP preload cancellation blocks only a matched list until a newer list con
   assert.equal(f.bridge.listed, true, 'bounded unknown cancellations do not suppress a valid list');
 });
 
+test('MCP cancels only exact unambiguous live tools/call ids and never succeeds after abort', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  const bind = () => assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  bind();
+  let entered, runs;
+  f.tools.execute = async ({ calls: [call], signal }) => {
+    const run = { signal, aborted: false, gate: Promise.withResolvers() };
+    runs.set(call.name, run);
+    signal.addEventListener('abort', () => { run.aborted = true; run.gate.resolve(); }, { once: true });
+    entered.get(call.name).resolve();
+    await run.gate.promise;
+    return { results: [{ callId: call.id, result: { isError: false,
+      content: [{ type: 'text', text: `${call.name} ok` }] } }] };
+  };
+  const start = async entries => {
+    entered = new Map(entries.map(([name]) => [name, Promise.withResolvers()]));
+    runs = new Map(); entries.forEach(([name]) => f.authorize(name));
+    const replies = entries.map(([name, id]) =>
+      f.post({ id, method: 'tools/call', params: { name, arguments: { n: 1 } } }));
+    await Promise.all([...entered.values()].map(item => item.promise));
+    return replies;
+  };
+  const cancel = (requestId, reason) => f.post({ method: 'notifications/cancelled',
+    params: { requestId, ...(reason === undefined ? {} : { reason }) } });
+  let [first, second] = await start([['allowed', 42], ['duplicate', '43']]);
+  let cancelled = await cancel('42', 'secret reason');
+  assert.deepEqual([cancelled.status, await cancelled.text(), runs.get('allowed').aborted, runs.get('duplicate').aborted], [202, '', false, false]);
+  cancelled = await cancel(42, 'secret reason');
+  first = await (await first).json();
+  assert.deepEqual([cancelled.status, await cancelled.text(), runs.get('allowed').aborted, runs.get('duplicate').aborted,
+    first.result.isError, JSON.stringify(first).includes('secret reason')], [202, '', true, false, true, false]);
+  assert.equal((await f.call()).isError, true);
+  runs.get('duplicate').gate.resolve();
+  assert.deepEqual((await (await second).json()).result, { content: [{ type: 'text', text: 'duplicate ok' }] });
+  [first, second] = await start([['allowed', 'same'], ['duplicate', 'same']]);
+  assert.equal((await cancel('same')).status, 202);
+  assert.deepEqual([...runs.values()].map(run => run.aborted), [false, false]);
+  const remaining = runs.get('duplicate');
+  runs.get('allowed').gate.resolve();
+  assert.deepEqual((await (await first).json()).result, { content: [{ type: 'text', text: 'allowed ok' }] });
+  assert.equal((await cancel('same')).status, 202);
+  assert.equal(remaining.aborted, false);
+  remaining.gate.resolve();
+  assert.deepEqual((await (await second).json()).result, { content: [{ type: 'text', text: 'duplicate ok' }] });
+});
+
 test('short MCP names fit the agy wire limit and stay scoped to one bridge', deadline, async t => {
   const old = await fixture(t);
   const f = await fixture(t);
@@ -832,6 +879,77 @@ test('MCP appends only matched-result repeat notices, once, preserving errors an
   contexts = [notice('x'.repeat(8 * 1024 * 1024))];
   f.authorize();
   assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'tool output' }] });
+});
+
+test('MCP forwards exact PTC deferred contexts only on matched successful top-level run tools', deadline, async t => {
+  const f = await fixture(t);
+  for (const name of ['run_code', 'cua_run_code']) {
+    const tool = schema(name);
+    f.visible.set(name, tool); f.toolStep.declarations.push(tool); f.options.tools.push(tool);
+  }
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const imageRef = { attachmentId: `sha256:${'b'.repeat(64)}`, mediaType: 'image/png', bytes: 3,
+    width: 960, height: 600, coordinateSpace: { width: 1440, height: 900 } };
+  const plain = { attachmentId: `sha256:${'c'.repeat(64)}`, mediaType: 'image/png', bytes: 3 };
+  const file = { attachmentId: `sha256:${'d'.repeat(64)}`, name: 'nested.txt', bytes: 3 };
+  const ptc = content => ({ role: 'user', source: { kind: 'ptc-mode' }, content });
+  const text = value => ({ type: 'text', text: value });
+  const reads = [];
+  f.services.attachments = { async readImageRequest(input) {
+    reads.push(input);
+    return input === imageRef ? { data: Uint8Array.of(1), mediaType: 'image/png', width: 960, height: 600 }
+      : { data: Uint8Array.of(2), mediaType: 'image/png', width: 640, height: 480 };
+  } };
+  f.services.llm = { fileRequestText(input) { assert.deepEqual(input, file); return 'nested file text'; } };
+  const call = async (name, additionalContexts, { isError = false, batch = [], other = [], content } = {}) => {
+    const outer = content ?? [{ type: 'text', text: isError ? 'outer failed' : 'outer ok' }];
+    f.tools.execute = async ({ calls }) => ({ results: [
+      { callId: 'other-call', result: { isError: false, content: [text('other')], additionalContexts: other } },
+      { callId: calls[0].id, result: { isError, content: outer, additionalContexts } },
+    ], additionalContexts: batch, concluded: false });
+    f.authorize(name);
+    return f.call(name, undefined, { n: 1 });
+  };
+  const reminder = { role: 'user', source: { kind: 'repeat-tool-reminder', form: 'notice' }, content: [text('keep notice')] };
+  assert.deepEqual(await call('run_code', [ptc([text('nested text'), { type: 'image', attachment: plain, offloaded: true },
+    { type: 'image', attachment: imageRef }, text('after image'), { type: 'file', attachment: file }]), reminder]),
+  { content: [text('outer ok'), text('keep notice'), text('nested text'),
+    text('[Image unavailable in the host tool result]'),
+    text('<image_resize_notice>Coordinate space 1440x900. Convert preview pixels once using '
+      + 'x = imageX * 1440 / 960, y = imageY * 900 / 600.</image_resize_notice>'),
+    { type: 'image', data: 'AQ==', mimeType: 'image/png' }, text('after image'), text('nested file text')] });
+  assert.deepEqual(reads, [imageRef]);
+  assert.deepEqual(await call('cua_run_code', [ptc([text('cua nested text'), { type: 'image', attachment: plain }])]),
+    { content: [text('outer ok'), text('cua nested text'), { type: 'image', data: 'Ag==', mimeType: 'image/png' }] });
+  const outer = { content: [text('outer ok')] };
+  const valid = ptc([{ type: 'image', attachment: plain }]);
+  for (const context of [
+    ptc([text('plain only')]),
+    ptc([{ type: 'image', data: 'AQ==', mimeType: 'image/png' }]),
+    ptc([{ type: 'image', attachment: plain }, { type: 'audio', data: 'x' }]),
+    ptc([{ type: 'image', attachment: plain }, { type: 'file', attachment: { ...file, attachmentId: 'bad' } }]),
+    { ...valid, role: 'assistant' },
+    { ...valid, source: { kind: 'ptc-mode', form: 'notice' } },
+    { ...valid, source: { kind: 'other' } },
+  ]) assert.deepEqual(await call('run_code', [context]), outer);
+  assert.deepEqual(await call('allowed', [valid]), outer);
+  assert.deepEqual(await call('run_code', [valid], { isError: true }), { isError: true, content: [text('outer failed')] });
+  assert.deepEqual(await call('run_code', [], { other: [valid], batch: [valid] }), outer);
+  assert.deepEqual(reads, [imageRef, plain]);
+  const tooLarge = await call('run_code', [ptc([text('\u0000'.repeat(1_500_000)), { type: 'image', attachment: plain }]), reminder]);
+  assert.deepEqual(tooLarge, { content: [text('outer ok'), text('keep notice'),
+    text('[Additional context unavailable: bridge result size limit]'),
+    { type: 'image', data: 'Ag==', mimeType: 'image/png' }] });
+  const mainContent = [text('outer ok'), { type: 'image', attachment: imageRef }];
+  const control = await call('run_code', [reminder], { content: mainContent });
+  assert.ok(control.content.some(part => part.text === 'keep notice') && control.content.some(part => part.text?.startsWith('<image_resize_notice>')));
+  const cost = item => Buffer.byteLength(JSON.stringify(item)) + 1;
+  const fill = 'x'.repeat(8 * 1024 * 1024 - 1024 - cost(text('outer ok')) - cost(text('keep notice'))
+    - cost({ type: 'image', data: 'AQ==', mimeType: 'image/png' }) - cost(text('x')) + 1 - 100);
+  const filled = await call('run_code', [ptc([text(fill), { type: 'image', attachment: plain, offloaded: true }]), reminder],
+    { content: mainContent });
+  assert.deepEqual(filled.content.slice(0, control.content.length), control.content);
 });
 
 test('MCP forwards only terminal update_goal successes and exact held-input reminders', deadline, async t => {

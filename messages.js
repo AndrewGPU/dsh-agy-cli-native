@@ -187,17 +187,21 @@ function budgetPrompt(prompt, hasToolHistory, notices) {
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
 const markedSource = value => typeof value === 'string' && value.trim() !== '';
 
-// Exact notice pairs; these active producers omit the optional form.
+// Only these exact host-context pairs can stand alone as a host-dispatched request.
+const dispatchedHostForms = new Map([
+  ['tool-jobs', 'notice'], ['subagent-settled', 'notice'], ['cua-inputs-released', 'notice'],
+  ['agent-message', 'relay'], ['user-question-reply', undefined],
+  ['hooks-claude-code', undefined], ['hooks-codex', undefined],
+]);
+// Exact host-context pairs; these active producers omit the optional form.
 const hostContextForms = new Map([
+  ...dispatchedHostForms,
   ['model-selection', 'notice'], ['cua-activity', 'notice'], ['plan-mode', 'notice'], ['action-cards', 'notice'],
-  ['tool-jobs', 'notice'], ['repeat-tool-reminder', 'notice'], ['timeline-priority', 'notice'],
-  ['cua-held-inputs', 'notice'], ['cua-inputs-released', 'notice'],
-  ['subagent-settled', 'notice'], ['working-directory', undefined], ['user-approval', undefined], ['ptc-mode', undefined],
+  ['repeat-tool-reminder', 'notice'], ['timeline-priority', 'notice'], ['cua-held-inputs', 'notice'],
+  ['working-directory', undefined], ['user-approval', undefined], ['ptc-mode', undefined],
   ['agent-instructions', 'instructions'], ['skill-invocation', 'instructions'],
   ['skill-catalog', 'catalog'], ['session-reference', 'recall'], ['plugin-reference', 'recall'],
 ]);
-// Only these exact notices can stand alone as a host-dispatched request.
-const dispatchedNoticeKinds = new Set(['tool-jobs', 'subagent-settled', 'cua-inputs-released']);
 function isHostContext(message) {
   if (message?.role !== 'user') return false;
   const kind = message.source?.kind;
@@ -215,6 +219,9 @@ function isHostContext(message) {
 
 const isRealUser = message => message?.role === 'user' && Array.isArray(message.content)
   && message.source?.kind === 'user' && message.source.form === undefined;
+
+const isEmptyRetry = message => message?.role === 'user' && Array.isArray(message.content)
+  && message.content.length === 0 && message.source?.kind === 'retry' && message.source.form === undefined;
 
 // Only a complete, non-blank pure-text runtime snapshot can supersede an earlier one.
 const isRuntimeContextSnapshot = message => message?.source?.kind === 'runtime-context'
@@ -236,9 +243,13 @@ function requestUserIndex(messages, end = messages.length) {
     index--;
   } else if (last?.role !== 'user') return -1;
   let dispatchedNotice;
-  while (index >= 0 && isHostContext(messages[index])) {
-    const { kind, form } = messages[index].source;
-    if (dispatchedNotice === undefined && form === 'notice' && dispatchedNoticeKinds.has(kind)) dispatchedNotice = index;
+  while (index >= 0) {
+    const message = messages[index];
+    if (isEmptyRetry(message)) { index--; continue; }
+    if (!isHostContext(message)) break;
+    const { kind, form } = message.source;
+    if (dispatchedNotice === undefined && dispatchedHostForms.has(kind)
+        && dispatchedHostForms.get(kind) === form) dispatchedNotice = index;
     index--;
   }
   if (index >= 0 && messages[index]?.role === 'user') return index;
@@ -277,7 +288,7 @@ export async function buildPrompt(messages, {
   let tailValid = Number.isSafeInteger(unsentFrom) && unsentFrom >= 0 && current > unsentFrom;
   for (let index = unsentFrom; tailValid && index < messages.length; index++) {
     const message = messages[index];
-    tailValid = isRealUser(message) || isHostContext(message)
+    tailValid = isRealUser(message) || isHostContext(message) || isEmptyRetry(message)
       || (index === messages.length - 1 && message?.role === 'developer');
   }
   const batch = tailValid;
@@ -312,6 +323,7 @@ export async function buildPrompt(messages, {
         if (content.length) label = leading ? `[${role} context]\n` : `[Historical ${role} message — context only]\n`;
         break;
       case 'user':
+        if (isEmptyRetry(message)) break;
         if (isHostContext(message)) label = '[Host context]\n';
         else if (!plain) label = active ? '[Current user]\n' : '[Past user]\n';
         break;
@@ -426,7 +438,7 @@ function updateInputHash(hash, message, leading) {
   // model-facing content, not IDs, provider metadata, hidden reasoning or object identity.
   const entry = role === 'tool' ? [role, toolCallId, isError === true, visible]
     : role === 'system' || role === 'developer' ? [role, content.length > 0, visible]
-    : isHostContext(message) ? [role, message.source.kind, message.source.form, visible]
+    : (isHostContext(message) || isEmptyRetry(message)) ? [role, message.source.kind, message.source.form, visible]
     : role === 'user' ? [role, isRealUser(message), visible]
     : [role, visible];
   hash.update(JSON.stringify(entry)).update('\n');
