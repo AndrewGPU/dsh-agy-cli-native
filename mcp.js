@@ -319,6 +319,15 @@ function foldToolText(value) {
   return toolTextHead(value, headBudget) + marker + toolTextTail(value, available - headBudget);
 }
 
+// Accept the durable reference fields the host handle needs; backend-specific
+// name policy stays with the host.
+function validFileRef(ref) {
+  if (!record(ref) || typeof ref.attachmentId !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(ref.attachmentId) ||
+      typeof ref.name !== 'string' || !ref.name.trim() || ref.name === '.' || ref.name === '..' ||
+      /[/\\\u0000-\u001f\u007f]/.test(ref.name)) return false;
+  return Number.isSafeInteger(ref.bytes) && ref.bytes >= 0;
+}
+
 function error(code, message) { return { error: { code, message } }; }
 function failure(text = 'The host tool failed or was denied.') {
   return { isError: true, content: [{ type: 'text', text }] };
@@ -383,6 +392,18 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
         }
       }
       item ??= { type: 'text', text: '[Image unavailable in the host tool result]' };
+    } else if (!failed && part?.type === 'file') {
+      let text;
+      try {
+        const ref = part.attachment;
+        if (part.offloaded !== true && validFileRef(ref)) {
+          const llm = ctx.get?.('llm');
+          const value = typeof llm?.fileRequestText === 'function' ? llm.fileRequestText(ref) : undefined;
+          signal.throwIfAborted();
+          if (string(value) && value.trim()) text = value;
+        }
+      } catch { signal.throwIfAborted(); }
+      item = { type: 'text', text: text ?? '[File unavailable in the host tool result]' };
     }
     if (item) {
       remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;

@@ -1,11 +1,62 @@
+import { createHash } from 'node:crypto';
+
 const PROVIDER = 'agy-cli-native';
 const PROTOCOL_VERSION = 1;
 const text = value => typeof value === 'string' && value.length > 0;
 const rows = value => Array.isArray(value) ? value : [];
 const unsafeLabel = /[\p{Cc}\p{Bidi_Control}]/u;
+const LOAD_DIGEST_SEED = 'agy-load-replay-v1';
 
 function error(code, message) {
   return Object.assign(new Error(message), { code });
+}
+
+// One bounded streaming digest for committed turns and session/load replay.
+// Consecutive same-role text is one segment; each image or resource block is
+// its own segment. Switching role or type starts a new segment from the prior
+// fixed-size digest and explicit role/type, so text chunk borders do not matter.
+function loadAccumulator(previous) {
+  let digest = previous?.digest ?? LOAD_DIGEST_SEED;
+  let segments = previous?.segments ?? 0;
+  let pending;
+  let bad = false;
+  const closeText = () => {
+    if (!pending) return;
+    digest = pending.hash.digest('hex');
+    segments++;
+    pending = undefined;
+  };
+  const start = (role, type) => createHash('sha256').update(digest).update('\0')
+    .update(role).update('\0').update(type).update('\0');
+  return {
+    add(role, block) {
+      if (bad) return;
+      const type = block?.type;
+      if (type === 'text' && typeof block.text === 'string') {
+        if (!block.text.length) return;
+        if (!pending || pending.role !== role) {
+          closeText();
+          pending = { role, hash: start(role, 'text') };
+        }
+        pending.hash.update(block.text, 'utf16le');
+      } else if (type === 'image' && text(block.mimeType) && text(block.data)) {
+        closeText();
+        digest = start(role, 'image').update(JSON.stringify([block.mimeType, block.data])).digest('hex');
+        segments++;
+      } else if (type === 'resource' && text(block.resource?.uri) &&
+                 text(block.resource.mimeType) && typeof block.resource.blob === 'string') {
+        closeText();
+        digest = start(role, 'resource')
+          .update(JSON.stringify([block.resource.uri, block.resource.mimeType, block.resource.blob])).digest('hex');
+        segments++;
+      } else bad = true;
+    },
+    finish() {
+      if (bad) return null;
+      closeText();
+      return segments ? { digest, segments } : null;
+    },
+  };
 }
 
 function choices(options, key = 'value', model = false) {
@@ -279,10 +330,38 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     }
   }
 
-  // One attachment method is chosen at handshake time and never retried with the other.
+  // One attachment method is chosen at handshake time. Only an explicit
+  // session/resume rejection may try the same ACP session/load once, and only
+  // when both methods were advertised at handshake.
   const canResume = mcpServers.length > 0 && httpMcpDeclared && attachMethod !== undefined;
+  const canLoadAfterResume = canResume && resumeDeclared && loadDeclared;
+  const loadable = canResume && loadDeclared;
+  let loadSummary;
+  let binarySent = false;
 
-  async function resume(mcpServers, signal) {
+  function rememberTurn(prompt, assistantText) {
+    if (!loadable) return;
+    if (!Array.isArray(prompt) || !text(assistantText)) {
+      loadSummary = null;
+      return;
+    }
+    const next = loadSummary === null ? undefined : loadAccumulator(loadSummary);
+    for (const block of prompt) {
+      if (block?.type === 'image' || block?.type === 'resource') binarySent = true;
+      next?.add('user', block);
+    }
+    if (!next) return;
+    next.add('agent', { type: 'text', text: assistantText });
+    loadSummary = next.finish();
+  }
+
+  function replayFailure(message) {
+    const failure = error('AGY_LOAD_REPLAY_MISMATCH', message);
+    if (binarySent) failure.binaryAttachments = true;
+    return failure;
+  }
+
+  async function attach(method, mcpServers, signal) {
     signal?.throwIfAborted();
     if (!Array.isArray(mcpServers) || !mcpServers.length || mcpServers.some(server => server?.type !== 'http')) {
       throw new TypeError('Resume requires at least one HTTP MCP server.');
@@ -297,10 +376,29 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     if (!modelOk(session) || !effortOk(session)) {
       throw error('AGY_CONFIG_REJECTED', 'The current ACP model or reasoning effort is not confirmed.');
     }
-    // session/load replays history before its reply. With no onUpdate, replay is
-    // ignored and the awaiting prompt only starts after confirmation.
-    const reply = await rpc.request(attachMethod, { sessionId, ...sessionParams(cwd, mcpServers) }, { signal });
+    const expected = method === 'session/load' ? loadSummary : undefined;
+    if (method === 'session/load' && !expected) {
+      throw replayFailure('The local agy CLI session/load replay cannot be verified.');
+    }
+    const replay = expected ? loadAccumulator() : undefined;
+    const onUpdate = replay ? params => {
+      const update = params?.update;
+      const role = update?.sessionUpdate === 'user_message_chunk' ? 'user' :
+        update?.sessionUpdate === 'agent_message_chunk' ? 'agent' : undefined;
+      if (role) replay.add(role, update.content);
+    } : undefined;
+    // session/load replays history before its reply. Only this local
+    // accumulator sees those chunks; session/resume installs no subscriber.
+    const reply = await rpc.request(method, { sessionId, ...sessionParams(cwd, mcpServers) }, {
+      signal, ...(onUpdate ? { onUpdate } : {}),
+    });
     signal?.throwIfAborted();
+    if (replay) {
+      const observed = replay.finish();
+      if (!observed || observed.digest !== expected.digest || observed.segments !== expected.segments) {
+        throw replayFailure('The local agy CLI did not replay the committed conversation.');
+      }
+    }
     if (!reply || typeof reply !== 'object' || Array.isArray(reply) ||
         (Object.hasOwn(reply, 'sessionId') && reply.sessionId !== sessionId) ||
         !modelOk(reply) || !effortOk(reply)) {
@@ -309,6 +407,10 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     session = { ...session, configOptions: reply.configOptions };
   }
 
+  async function resume(mcpServers, signal) { return attach(attachMethod, mcpServers, signal); }
+  async function load(mcpServers, signal) { return attach('session/load', mcpServers, signal); }
+
   return { sessionId, capabilities, discoverCatalog, select, defaultEffort, confirmedEffort,
-    ...(canResume ? { resume } : {}) };
+    ...(canResume ? { resume } : {}), ...(canLoadAfterResume ? { load } : {}),
+    ...(loadable ? { rememberTurn } : {}) };
 }

@@ -215,7 +215,7 @@ export function spawnAgy(_ctx, {
     if (pending.size >= MAX_PENDING) throw failure('LIMIT');
     const id = nextId++;
     return new Promise((resolve, reject) => {
-      const entry = { id, sessionId, timeoutMs, onUpdate, resolve, reject };
+      const entry = { id, method, sessionId, timeoutMs, onUpdate, resolve, reject };
       if (signal != null) {
         try {
           entry.abortListener = addAbortListener(signal, () => {
@@ -311,7 +311,13 @@ export function spawnAgy(_ctx, {
       }
       const entry = pending.get(msg.id);
       if (entry) {
-        const error = hasError ? Object.assign(failure('RPC_REJECTED'), { rpcCode: msg.error.code }) : null;
+        // Never retain the peer's text: compare the complete, single-line
+        // instruction for this exact session/resume and expose only a boolean.
+        const loadHint = hasError && msg.error.code === -32603 && entry.method === 'session/resume' &&
+          typeof entry.sessionId === 'string' && !/[\r\n]/.test(msg.error.message) &&
+          msg.error.message === `Failed to read session ${entry.sessionId}; retry, or load it with session/load`;
+        const error = hasError ? Object.assign(failure('RPC_REJECTED'),
+          { rpcCode: msg.error.code, ...(loadHint ? { rpcLoadHint: true } : {}) }) : null;
         settle(entry, error, msg.result);
       }
     }

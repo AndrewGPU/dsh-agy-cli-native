@@ -356,6 +356,42 @@ test('MCP projects authoritative image results within the host budget and signal
   assert.equal(activeHolds, 0, 'revocation releases the hold');
 });
 
+test('MCP projects host file handles in order and fails closed on invalid files', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const ref = { attachmentId: `sha256:${'a'.repeat(64)}`, name: 'report.txt', bytes: 3 };
+  const unavailable = [{ type: 'text', text: '[File unavailable in the host tool result]' }];
+  let content = [{ type: 'text', text: 'before' }, { type: 'file', attachment: ref },
+    { type: 'image', attachment: { attachmentId: 'fixture' } }, { type: 'text', text: 'after' }];
+  let isError = false, calls = 0;
+  f.services.llm = { fileRequestText(input) { calls++; assert.equal(this, f.services.llm);
+    assert.equal(input, ref); return ' Host file handle '; } };
+  f.services.attachments = { async readImageRequest() { return { data: Buffer.from([0]), mediaType: 'image/png' }; } };
+  f.tools.execute = async ({ calls: batch }) => ({ results: [{ callId: batch[0].id, result: { isError, content } }] });
+  const issue = async () => { f.authorize(); return f.call(); };
+  assert.deepEqual((await issue()).content, [
+    { type: 'text', text: 'before' }, { type: 'text', text: ' Host file handle ' },
+    { type: 'image', data: 'AA==', mimeType: 'image/png' }, { type: 'text', text: 'after' },
+  ]);
+  for (const part of [{ type: 'file' }, { type: 'file', attachment: { ...ref, attachmentId: 'nope' } },
+    { type: 'file', attachment: { ...ref, name: '../x' } }, { type: 'file', attachment: { ...ref, bytes: -1 } },
+    { type: 'file', attachment: { ...ref, bytes: '3' } }, { type: 'file', attachment: ref, offloaded: true }]) {
+    content = [part];
+    assert.deepEqual((await issue()).content, unavailable);
+  }
+  content = [{ type: 'file', attachment: ref }];
+  for (const service of [ undefined, {}, { fileRequestText: null }, { fileRequestText() { throw new Error('secret'); } },
+    { fileRequestText: () => '' }, { fileRequestText: () => '   ' }, { fileRequestText: () => null } ]) {
+    f.services.llm = service; assert.deepEqual((await issue()).content, unavailable);
+  }
+  for (isError of [ true, undefined ]) {
+    f.services.llm = { fileRequestText() { calls++; return 'leaked'; } };
+    assert.deepEqual(await issue(), { isError: true, content: [{ type: 'text', text: 'The host tool failed or was denied.' }] });
+  }
+  assert.equal(calls, 1, 'invalid, offloaded, and failed files never reach the host');
+});
+
 test('MCP aborts in-flight work when its call, authorization, or transport ends', deadline, async t => {
   const f = await fixture(t);
   await f.assemble();

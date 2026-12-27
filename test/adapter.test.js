@@ -532,7 +532,7 @@ test('normalizes peer cancellation and rejects unadvertised native tools', fakeC
   }, {}, { trace: true });
 });
 
-test('rejects blank and thought-only end turns after usage without finishing or resending', fakeCliTest, async () => {
+test('rejects blank, thought-only and refused compaction turns after usage without finishing or resending', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     const text = params.prompt.at(-1).text;
     if (text === 'blank') {
@@ -542,6 +542,10 @@ test('rejects blank and thought-only end turns after usage without finishing or 
       chunk('thought', 'only-thought');
       respond({ stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } });
     } else if (text === 'refuse') respond({ stopReason: 'refusal' });
+    else if (text === 'refuse-text') {
+      chunk('message', 'I cannot help with that.');
+      respond({ stopReason: 'refusal', usage: { inputTokens: 1, outputTokens: 1 } });
+    }
     else if (text === 'limit') respond({ stopReason: 'max_tokens' });
     else { chunk('message', '  ' + text + '  '); respond({ stopReason: 'end_turn' }); }
   }`, async ({ stream, transcript }) => {
@@ -564,6 +568,17 @@ test('rejects blank and thought-only end turns after usage without finishing or 
     assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, 2);
     assert.deepEqual((await collect(stream('refuse'))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
     assert.deepEqual((await collect(stream('limit'))).at(-1), { type: 'finish', reason: { kind: 'max-tokens' } });
+    const refused = [];
+    const promptsBefore = (await transcript()).filter(row => row.method === 'session/prompt').length;
+    await assert.rejects((async () => {
+      for await (const event of stream('refuse-text', { purpose: 'compaction' })) refused.push(event);
+    })(), { code: 'AGY_COMPACTION_REFUSED' });
+    assert.equal(refused.at(-1)?.type, 'usage');
+    assert.deepEqual((await collect(stream('refuse-text'))).at(-1), { type: 'finish', reason: { kind: 'stop' } });
+    assert.deepEqual((await collect(stream('limit', { purpose: 'compaction' }))).at(-1),
+      { type: 'finish', reason: { kind: 'max-tokens' } });
+    assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, promptsBefore + 3,
+      'compaction refusals and caps are not retried; ordinary refusal remains a stop');
     const kept = await collect(stream('kept'));
     assert.equal(kept.find(event => event.type === 'text-delta').text, '  kept  ');
     assert.deepEqual(kept.at(-1), { type: 'finish', reason: { kind: 'stop' } });
@@ -1417,6 +1432,7 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
 function resumeToolHost(extra) {
   let assemble;
   const reads = [];
+  const fileReads = [];
   const agent = { session: { id: 'test-session' } };
   const tool = { name: 'eligible', description: 'fixture', parameters: { type: 'object' } };
   const declared = extra ? [tool, extra] : [tool];
@@ -1427,11 +1443,12 @@ function resumeToolHost(extra) {
     extra,
     services,
     reads,
+    fileReads,
     ctx: { on(event, callback) { if (event === 'system-prompt/assemble') assemble = callback; return () => {}; },
       get: name => name === 'attachments' ? { readImageRequest({ attachmentId }) {
         reads.push(attachmentId);
         return { data: Uint8Array.of(1), mediaType: 'image/png' };
-      } } : services[name] },
+      }, async *readFileStream({ attachmentId }) { fileReads.push(attachmentId); } } : services[name] },
     async bind(signal, declarations = declared) {
       assert.ok(assemble);
       const toolStep = { agent, declarations, declares: definition => declarations.includes(definition) };
@@ -1441,9 +1458,33 @@ function resumeToolHost(extra) {
   };
 }
 
+const fallbackCases = {
+  'fallback-method': { methods: ['session/resume', 'session/load'], code: -32601 },
+  'fallback-read': { methods: ['session/resume', 'session/load'], code: -32603,
+    message: 'Failed to read session fake-session; retry, or load it with session/load' },
+  'fallback-mismatch': { methods: ['session/resume'], code: -32603,
+    message: 'Failed to read session other-session; retry, or load it with session/load' },
+  'fallback-load-fail': { methods: ['session/resume', 'session/load'], code: -32601, loadFails: true },
+  'fallback-unconfirmed': { methods: ['session/resume', 'session/load'], code: -32601, attachReply: '{}' },
+  'fallback-unlisted': { methods: ['session/resume', 'session/load'], code: -32601, listOnResumeOnly: true },
+  'fallback-revoked': { methods: ['session/resume'], code: -32601 },
+  'fallback-old-answer': { methods: ['session/resume', 'session/load'], code: -32601 },
+  'fallback-no-load': { methods: ['session/resume'], code: -32601, noLoad: true },
+};
+
+const replayCases = {
+  'load-empty': 'empty',
+  'load-wrong-user': 'wrong-user',
+  'load-old-answer': 'old-answer',
+  'load-image-mismatch': 'image-mismatch',
+  'fallback-old-answer': 'old-answer',
+};
+
 for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withdrawn-3', 'withdrawn-2-error',
   'peer-close', 'unconfirmed', 'unlisted', 'no-effort', 'no-effort-bad', 'no-effort-drift',
-  'effort-switch', 'effort-restore', 'schema-change', 'history-change', 'load-only', 'load-unconfirmed']) {
+  'effort-switch', 'effort-restore', 'schema-change', 'history-change', 'load-only', 'load-unconfirmed',
+  'load-empty', 'load-wrong-user', 'load-old-answer', 'load-image-mismatch',
+  ...Object.keys(fallbackCases)]) {
   test({ confirmed: 'MCP resume rotates bridge with equivalent tools and sends only incremental history after tool updates',
     delayed: 'MCP resume waits for a delayed tools/list and sends only incremental history',
     'withdrawn-1': 'MCP resume fails closed when a tool disappears during its first bridge check',
@@ -1460,14 +1501,30 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     'no-effort-drift': 'MCP resume rejects added thought_level when absent originally and cold-rebuilds',
     'effort-switch': 'MCP resume switches effort on the same model and CLI with incremental history',
     'effort-restore': 'MCP resume restores initial effort on the same model and CLI with incremental history',
-    'load-only': 'MCP load-only rotates bridge on session/load, ignores replayed updates and sends only incremental history',
-    'load-unconfirmed': 'unconfirmed MCP load cold-rebuilds once before prompt with complete history' }[mode], fakeCliTest, async () => {
+    'load-only': 'MCP load-only verifies the committed replay and sends only incremental history',
+    'load-unconfirmed': 'unconfirmed MCP load cold-rebuilds once before prompt with complete history',
+    'load-empty': 'MCP load replay without user or answer evidence cold-rebuilds once with complete history',
+    'load-wrong-user': 'MCP load replay with a wrong user prompt cold-rebuilds once with complete history',
+    'load-old-answer': 'MCP load replay with an old answer cold-rebuilds once with complete history',
+    'load-image-mismatch': 'MCP load replay with a mismatched image fails closed and asks for re-attachment',
+    'fallback-method': 'MCP resume falls back once to session/load when the CLI reports the method missing',
+    'fallback-read': 'MCP resume falls back once to session/load for the CLI exact session read instruction',
+    'fallback-mismatch': 'MCP resume does not fall back to session/load for a near-miss -32603 read error',
+    'fallback-load-fail': 'MCP fallback load failure cold-rebuilds once with complete history',
+    'fallback-unconfirmed': 'unconfirmed MCP fallback load cold-rebuilds once with complete history',
+    'fallback-unlisted': 'MCP fallback load requires a fresh tools/list from its new bridge',
+    'fallback-revoked': 'MCP fallback load fails closed when a tool disappears before its fresh bridge binds',
+    'fallback-old-answer': 'MCP fallback load with an old replayed answer cold-rebuilds once with complete history',
+    'fallback-no-load': 'MCP resume rejection without loadSession support does not try session/load' }[mode], fakeCliTest, async () => {
     const withdrawnAt = Number(mode.match(/^withdrawn-(\d)/)?.[1] ?? 0);
     const resumeReject = mode === 'withdrawn-2-error';
     const host = resumeToolHost(withdrawnAt
       ? { name: 'remaining', description: 'fixture', parameters: { type: 'object' } } : undefined);
     const effortMode = mode.startsWith('effort-');
     const loadMode = mode.startsWith('load-');
+    const fallbackCase = fallbackCases[mode];
+    const replayMode = replayCases[mode] ?? 'first';
+    const preRejected = ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
     const lateList = mode === 'delayed' || (withdrawnAt > 0 && !resumeReject);
     const awaitList = lateList || resumeReject || mode === 'peer-close';
     const listedNames = withdrawnAt === 2 ? 'remaining' : withdrawnAt === 3 ? 'eligible,remaining' : 'eligible';
@@ -1475,13 +1532,16 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     const initialConfig = mode === 'no-effort-bad'
       ? "[config()[0], { category: 'thought', type: 'select', currentValue: 'low', options: [{ value: 'low', name: 'Low' }] }]"
       : mode.startsWith('no-effort') ? '[config()[0]]' : 'config()';
-    const attachReply = mode === 'unconfirmed' || mode === 'load-unconfirmed' ? '{}'
-      : `{ configOptions: ${mode === 'no-effort' ? '[config()[0]]' : 'config()'} }`;
+    const attachMethods = preRejected || withdrawnAt === 1
+      ? [] : (fallbackCase?.methods ?? [loadMode ? 'session/load' : 'session/resume']);
+    const attachReply = fallbackCase?.attachReply
+      ?? (mode === 'unconfirmed' || mode === 'load-unconfirmed' ? '{}'
+        : `{ configOptions: ${mode === 'no-effort' ? '[config()[0]]' : 'config()'} }`);
     await withPeer(`if (method === 'initialize') {
       respond({ protocolVersion: 1, agentCapabilities: {
-        promptCapabilities: { image: true },
+        promptCapabilities: { image: true, embeddedContext: true },
         sessionCapabilities: ${loadMode ? '{}' : '{ resume: {} }'},
-        ${loadMode || ['confirmed', 'unconfirmed'].includes(mode) ? 'loadSession: true,' : ''} mcpCapabilities: { http: true },
+        ${loadMode || (fallbackCase && !fallbackCase.noLoad) || ['confirmed', 'unconfirmed'].includes(mode) ? 'loadSession: true,' : ''} mcpCapabilities: { http: true },
       } });
       continue;
     }
@@ -1493,29 +1553,52 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       continue;
     }
     if (method === 'session/resume' || method === 'session/load') {
-      if ((method === 'session/load') !== ${loadMode}) throw new Error('Unexpected attachment method');
+      const attachIndex = (memo.attachIndex = (memo.attachIndex ?? 0) + 1);
+      if (method !== ${JSON.stringify(attachMethods)}[attachIndex - 1]) throw new Error('Unexpected attachment method');
       if (params.sessionId !== sessionId || params.cwd !== memo.cwd || params.mcpServers.length !== 1)
         throw new Error('Wrong attachment identity');
-      const next = params.mcpServers[0], old = memo.old;
-      if (next.url === old.url || new URL(next.url).pathname === new URL(old.url).pathname ||
-          next.headers[0].value === old.headers[0].value) throw new Error('Bridge did not rotate');
+      const next = params.mcpServers[0], old = memo.old, previous = memo.last ?? old;
+      if (next.url === previous.url || new URL(next.url).pathname === new URL(previous.url).pathname ||
+          next.headers[0].value === previous.headers[0].value) throw new Error('Bridge did not rotate');
+      memo.last = next;
       const post = (server, headers = server.headers) => fetch(server.url, {
         method: 'POST', signal: AbortSignal.timeout(1000),
         headers: { 'content-type': 'application/json', ...Object.fromEntries(headers.map(h => [h.name, h.value])) },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
       });
-      if ((await post(next, old.headers)).status !== 403) throw new Error('Old token accepted');
-      if (${mode !== 'unlisted' && !awaitList}) {
+      if ((await post(next, previous.headers)).status !== 403) throw new Error('Old token accepted');
+      if (${mode !== 'unlisted' && !awaitList && !fallbackCase?.listOnResumeOnly} ||
+          (${Boolean(fallbackCase?.listOnResumeOnly)} && method === 'session/resume')) {
         const listed = await post(next);
         if (listed.status !== 200 || (await listed.json()).result?.tools?.map(t => t.name).join(',') !== 'eligible')
           throw new Error('Pre-bind discovery failed');
       }
       let oldRejected = false;
-      try { const response = await post(old); oldRejected = response.status === 403 || response.status === 404; }
+      try { const response = await post(previous); oldRejected = response.status === 403 || response.status === 404; }
       catch { oldRejected = true; }
       if (!oldRejected) throw new Error('Old bridge remained accessible');
       if (method === 'session/load') {
-        chunk('message', 'stale-replayed-answer');
+        const replayMode = ${JSON.stringify(replayMode)};
+        const replayText = (kind, text) => {
+          for (let i = 0; i < text.length; i += 3)
+            update(kind, { content: { type: 'text', text: text.slice(i, i + 3) } });
+        };
+        const replayUser = mismatch => {
+          for (const part of memo.firstPrompt ?? []) {
+            if (part?.type === 'text') replayText('user_message_chunk', part.text);
+            else if (part?.type === 'image')
+              update('user_message_chunk', { content: { type: 'image', mimeType: part.mimeType,
+                data: mismatch && part.data === 'AQ==' ? 'Ag==' : part.data } });
+            else if (part?.type === 'resource')
+              update('user_message_chunk', { content: { type: 'resource', resource: part.resource } });
+          }
+        };
+        if (replayMode !== 'empty') {
+          if (replayMode === 'wrong-user') replayText('user_message_chunk', 'alpha');
+          else replayUser(replayMode === 'image-mismatch');
+          replayText('agent_message_chunk',
+            replayMode === 'old-answer' ? 'stale-replayed-answer' : memo.firstAnswer);
+        }
         update('tool_call', { toolCallId: 'stale-tool-call', name: 'eligible', args: {}, rawInput: {}, status: 'pending' });
         update('tool_call_update', { toolCallId: 'stale-tool-call', status: 'completed' });
       }
@@ -1524,6 +1607,15 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
           throw new Error('Rejected resume discovery failed');
         send({ id, error: { code: -32000, message: 'Resume rejected' } });
         continue;` : ''}
+      ${fallbackCase ? `if (method === 'session/resume') {
+        send({ id, error: { code: ${fallbackCase.code},
+          message: ${JSON.stringify(fallbackCase.message ?? 'Method not found')} } });
+        continue;
+      }` : ''}
+      ${fallbackCase?.loadFails ? `if (method === 'session/load') {
+        send({ id, error: { code: -32000, message: 'Load failed' } });
+        continue;
+      }` : ''}
       respond(${attachReply});
       ${lateList ? `setTimeout(async () => {
         const listed = await post(next);
@@ -1534,6 +1626,10 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       continue;
     }
     if (method === 'session/prompt') {
+      if (!memo.firstPrompt) {
+        memo.firstPrompt = params.prompt;
+        memo.firstAnswer = params.prompt.some(part => part.text?.includes('beta')) ? 'visible-two' : 'visible-one';
+      }
       if (${effortMode} && params.prompt.some(part => part.text?.includes('beta')) && (model !== 'fake-pro' || effort !== '${expectedEffort}'))
         throw new Error('Wrong final model or effort: ' + model + ':' + effort);
       chunk('message', params.prompt.some(part => part.text?.includes('beta')) ? 'visible-two' : 'visible-one');
@@ -1545,9 +1641,11 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       const tools = [structuredClone(host.tool), ...(withdrawnAt ? [structuredClone(host.extra)] : [])];
       const toolHistory = { tools: [{ ...structuredClone(host.tool), name: 'retired' }],
         updates: [{ messageId: 'change', additions: structuredClone(tools) }] };
-      const input = mode === 'unconfirmed'
+      const input = ['unconfirmed', 'load-only', 'load-image-mismatch'].includes(mode)
         ? [{ role: 'user', source: { kind: 'user' }, content: [
-          { type: 'image', attachment: { attachmentId: 'old' } }, { type: 'text', text: 'alpha' }] }]
+          { type: 'image', attachment: { attachmentId: 'old' } },
+          ...(mode === 'load-only' ? [{ type: 'file', attachment: { attachmentId: 'empty', bytes: 0 } }] : []),
+          { type: 'text', text: 'alpha' }] }]
         : [user('alpha')];
       if (mode === 'confirmed') input.push({ id: 'change', role: 'developer', content: [
         { type: 'tool-removal', toolName: 'retired' }, { type: 'tool-addition', toolName: 'eligible' },
@@ -1560,11 +1658,12 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       assert.deepEqual(first.at(-1), { type: 'finish', reason: { kind: 'stop' } });
       const secondSignal = new AbortController().signal;
       const secondStep = await host.bind(secondSignal);
-      if (withdrawnAt) {
+      const revokeAt = withdrawnAt || (mode === 'fallback-revoked' ? 3 : 0);
+      if (revokeAt) {
         const get = host.services.tools.get;
         let reads = 0;
         host.services.tools.get = (name, owner) =>
-          name === host.tool.name && ++reads >= withdrawnAt ? undefined : get(name, owner);
+          name === host.tool.name && ++reads >= revokeAt ? undefined : get(name, owner);
       }
       assert.notEqual(secondSignal, firstSignal);
       assert.notEqual(secondStep, firstStep);
@@ -1577,14 +1676,14 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       if (mode === 'schema-change') next.tools[0].parameters.properties = { query: { type: 'string' } };
       if (mode === 'history-change') next.toolHistory.updates[0].additions[0].parameters.title = 'changed';
       if (mode === 'no-effort') Object.setPrototypeOf(next.tools[0].parameters, null);
-      if (withdrawnAt) {
+      if (revokeAt || mode === 'load-image-mismatch') {
         await assert.rejects(collect(stream('beta', { signal: secondSignal, ...next, messages: history })),
-          { code: 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
+          { code: mode === 'load-image-mismatch' ? 'AGY_LOAD_REATTACH_REQUIRED' : 'AGY_TOOL_CONTEXT_UNAVAILABLE' });
         const rows = await transcript();
-        assert.equal(rows.filter(row => row.method === 'session/new').length, 1, 'withdrawn tool set must not cold-rebuild');
-        assert.equal(rows.filter(row => row.method === 'session/resume').length, withdrawnAt === 1 ? 0 : 1,
-          'resume is attempted only when the first bridge check still has the tool');
-        assert.equal(rows.filter(row => row.method === 'session/prompt').length, 1, 'no prompt may omit a withdrawn tool');
+        assert.deepEqual(rows.filter(row => row.method === 'session/resume' || row.method === 'session/load')
+          .map(row => row.method), attachMethods, 'failed reattachment must not add attempts');
+        assert.equal(rows.filter(row => row.method === 'session/new').length, 1, 'failed reattachment must not cold-rebuild');
+        assert.equal(rows.filter(row => row.method === 'session/prompt').length, 1, 'no second prompt may be sent');
         return;
       }
       const pending = collect(stream('beta', {
@@ -1601,14 +1700,19 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       const resumes = rows.filter(row => row.method === 'session/resume');
       const loads = rows.filter(row => row.method === 'session/load');
       const prompts = rows.filter(row => row.method === 'session/prompt');
-      const preRejected = ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
-      assert.equal(loads.length, loadMode ? 1 : 0, 'session/load is used once only when resume is not advertised');
-      assert.equal(resumes.length, loadMode || preRejected ? 0 : 1);
+      assert.deepEqual(rows.filter(row => row.method === 'session/resume' || row.method === 'session/load')
+        .map(row => row.method), attachMethods, 'attachments follow the advertised and rejected path');
       assert.equal(prompts.length, 2, 'no speculative or duplicate prompt');
-      const cold = !['confirmed', 'delayed', 'no-effort', 'effort-switch', 'effort-restore', 'load-only'].includes(mode);
+      const cold = !['confirmed', 'delayed', 'no-effort', 'effort-switch', 'effort-restore', 'load-only',
+        'fallback-method', 'fallback-read'].includes(mode);
       assert.equal(opens.length, cold ? 2 : 1, 'cold rebuild exactly once on failed reattachment');
       assert.equal(new Set(prompts.map(row => row.pid)).size, cold ? 2 : 1);
       if (!preRejected) assert.equal((loadMode ? loads : resumes)[0].pid, prompts[0].pid);
+      if (fallbackCase && loads.length) {
+        assert.equal(loads[0].pid, prompts[0].pid, 'fallback load stays on the same CLI');
+        assert.ok(rows.findIndex(row => row.method === 'session/resume') <
+          rows.findIndex(row => row.method === 'session/load'), 'load is attempted only after resume rejects');
+      }
       if (effortMode) {
         const firstPromptIdx = rows.findIndex(row => row.method === 'session/prompt');
         const setIdx = rows.findIndex((row, idx) => idx > firstPromptIdx &&
@@ -1631,12 +1735,23 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       } else {
         assert.doesNotMatch(secondText, /alpha|visible-one|\[Past assistant\]/);
       }
-      if (loadMode) assert.doesNotMatch(secondText, /stale-replayed-answer|stale-tool-call/);
+      if (loadMode || (fallbackCase && loads.length)) {
+        assert.doesNotMatch(secondText, /stale-replayed-answer|stale-tool-call/);
+      }
       if (mode === 'unconfirmed') {
         assert.deepEqual(host.reads, ['old', 'new']);
         assert.deepEqual(prompts[1].prompt.filter(part => part.type === 'image'),
           [{ type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
         assert.match(secondText, /historical attachment; bytes not replayed/);
+      }
+      if (mode === 'load-only') {
+        assert.ok(prompts[0].prompt.some(part => part.type === 'image'), 'the first turn sent an image');
+        assert.equal(prompts[0].prompt.find(part => part.type === 'resource')?.resource?.blob, '',
+          'the first turn sent the empty file blob');
+        assert.deepEqual(host.reads, ['old'], 'the answered image must not be read again');
+        assert.deepEqual(host.fileReads, ['empty'], 'the answered empty file must not be read again');
+        assert.equal(prompts[1].prompt.some(part => part.type === 'image' || part.type === 'resource'), false);
+        assert.doesNotMatch(secondText, /historical attachment; bytes not replayed/);
       }
     }, host.ctx, { trace: true, maxProcesses: 1 });
   });

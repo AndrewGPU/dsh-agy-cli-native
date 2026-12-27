@@ -49,6 +49,9 @@ const ERRORS = Object.freeze({
   AGY_OUTPUT_LIMIT: 'Antigravity CLI response exceeded the streaming output limit.',
   AGY_EMPTY_RESPONSE: 'Antigravity CLI ended the turn without a visible reply.',
   AGY_UPSTREAM_ERROR: 'Antigravity CLI returned an upstream error notice instead of a reply.',
+  AGY_COMPACTION_REFUSED: 'Antigravity CLI refused the compaction request. No summary was produced.',
+  AGY_LOAD_REPLAY_MISMATCH: 'Antigravity CLI session replay did not match the committed conversation.',
+  AGY_LOAD_REATTACH_REQUIRED: 'Antigravity CLI could not verify the loaded conversation with its earlier image or file attachments. Re-attach the necessary historical attachments and try again.',
   AGY_PROMPT_TOO_LARGE: 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.',
   AGY_EXECUTED_TURN_TRUNCATED: 'Antigravity CLI truncated this turn after a host tool had already run, so the turn is not replayed.',
   AGY_TURN_LIMIT: 'Antigravity CLI reached its turn request limit.',
@@ -700,16 +703,42 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         }
       }
       if (resumeTools) {
-        try {
-          // The previous turn's server is gone. Make a fresh, request-scoped
-          // server and authorize it only while ACP reattaches to this session.
+        // Each attempt gets its own authorized bridge; only that bridge's
+        // tools/list may confirm the reattachment.
+        const attach = async run => {
           entry.bridgeTask = createBridge(ctx, toolContext).then(bridge => { entry.bridge = bridge; return bridge; });
           await waitFor(entry.bridgeTask, scoped);
           checkLive(scoped);
           bindBridge(entry, request, scoped);
           if (entry.bridge.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
-          await waitFor(entry.session.resume([entry.bridge.server], scoped), scoped);
+          await waitFor(run(entry.bridge.server), scoped);
           checkLive(scoped);
+        };
+        try {
+          try {
+            // The previous turn's server is gone. Make a fresh, request-scoped
+            // server and authorize it only while ACP reattaches to this session.
+            await attach(server => entry.session.resume([server], scoped));
+          } catch (error) {
+            // Only the CLI's explicit refusal of this session/resume may retry
+            // the same ACP session with load. Never after cancellation, changed
+            // authority, a closed transport, or any other stage's failure.
+            if (error?.code !== 'RPC_REJECTED' || entry.rpc.closed ||
+                typeof entry.session.load !== 'function' ||
+                (error.rpcCode !== -32601 && (error.rpcCode !== -32603 || error.rpcLoadHint !== true))) throw error;
+            checkLive(scoped);
+            if (entry.bridge?.withdrawn || toolContext.get(request.options) !== request.context) {
+              throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+            }
+            // Revoke and close the rejected bridge first. A separate fresh bridge
+            // is required so an early or late old tools/list cannot authorize load.
+            unbind(entry);
+            await retireBridge(entry);
+            checkLive(scoped);
+            if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+            if (entry.rpc.closed) throw error;
+            await attach(server => entry.session.load([server], scoped));
+          }
           if (!entry.rpc.closed && !entry.bridge.listed && !entry.bridge.withdrawn) {
             // The resumed CLI can deliver its first tool list just after ACP confirms.
             await waitFor(entry.bridge.waitListed(400), scoped);
@@ -725,6 +754,9 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.rpcCode === -32800 ||
               error?.code === 'AGY_TOOL_CONTEXT_UNAVAILABLE') throw error;
           if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+          if (error?.code === 'AGY_LOAD_REPLAY_MISMATCH' && error.binaryAttachments === true) {
+            throw failure('AGY_LOAD_REATTACH_REQUIRED');
+          }
           await close(entry);
           entry = await newEntry(key, owner, backend, signal, settings);
           scoped = AbortSignal.any([signal, entry.controller.signal]);
@@ -854,6 +886,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const usage = parseUsage(response?.usage);
       if (usage) yield { type: 'usage', usage };
       ensureRunning(scoped);
+      // A refusal is not a usable compaction summary, even when it has text.
+      if (compaction && response?.stopReason === 'refusal') throw failure('AGY_COMPACTION_REFUSED');
       const reason = finishReason(response?.stopReason);
       // Preserve closed blocks and confirmed usage, but never commit an empty turn.
       if (response?.stopReason === 'end_turn' && !visible.some(text => text.trim())) throw failure('AGY_EMPTY_RESPONSE');
@@ -874,6 +908,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         if (entry.resumableTools) {
           entry.agentRef = new WeakRef(context.agent);
           entry.hostSessionRef = new WeakRef(hostSession);
+          entry.session.rememberTurn?.(prompt, assistantText);
         }
       }
       terminal = { type: 'finish', reason };

@@ -67,6 +67,40 @@ test('adds a resize notice only for known differing pixels and remaining bytes',
     [text(fill(0)), shown, shown]);
 });
 
+test('reuses bounded image variants only within one prompt and for the same full reference', async () => {
+  const aRef = { ...image.attachment, name: 'a.png', coordinateSpace: { width: 1440, height: 900 } };
+  const bRef = { ...aRef, name: 'b.png', coordinateSpace: { width: 1200, height: 800 } };
+  const a = { ...image, attachment: aRef };
+  const b = { ...image, attachment: bRef };
+  let reads = 0;
+  const options = { capabilities: { image: true }, attachments: { async readImageRequest(ref) {
+    reads += 1;
+    return { data: Uint8Array.of(ref.name === 'a.png' ? 1 : 2), mediaType: 'image/png', width: 960, height: 600 };
+  } } };
+  const prompt = await buildPrompt([user(a, b, structuredClone(a))], options);
+  assert.equal(reads, 2);
+  assert.deepEqual(prompt, [
+    text(resizeNotice), { type: 'image', mimeType: 'image/png', data: 'AQ==' },
+    text('<image_resize_notice>Coordinate space 1200x800. Convert preview pixels once using x = imageX * 1200 / 960, y = imageY * 800 / 600.</image_resize_notice>'),
+    { type: 'image', mimeType: 'image/png', data: 'Ag==' },
+    text(resizeNotice), { type: 'image', mimeType: 'image/png', data: 'AQ==' },
+  ]);
+  assert.notEqual(prompt[1], prompt[5]);
+  await buildPrompt([user(a, b, structuredClone(a))], options);
+  assert.equal(reads, 4, 'cache must not cross requests');
+});
+
+test('charges every occurrence and revalidates when the budget target shrinks', async () => {
+  const large = { ...image, attachment: { ...image.attachment, bytes: 1_600_000 } };
+  const targets = [];
+  const attachments = { async readImageRequest(ref, target) { targets.push(target.maxImageBytes);
+    return { data: new Uint8Array(large.attachment.bytes), mediaType: 'image/png' }; } };
+  const prompt = await buildPrompt([user(...Array(6).fill(large), text('continue'))], { capabilities: { image: true }, attachments });
+  assert.deepEqual(targets, [2_000_000, 1_600_000]);
+  assert.equal(prompt.filter(block => block.type === 'image').length, 5);
+  assert.deepEqual(prompt.slice(-2), [text('[image (1600000 bytes): prompt attachment budget exhausted]'), text('continue')]);
+});
+
 test('unsentFrom activates only real users in a verified tail, budgeting the last request first', async () => {
   const realUser = (...content) => ({ ...user(...content), source: { kind: 'user' } });
   const photo = attachmentId => ({ ...image, attachment: { ...image.attachment, attachmentId } });

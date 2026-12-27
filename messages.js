@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 
 const ATTACHMENT_LIMIT = 2_000_000;
 const PROMPT_ATTACHMENT_LIMIT = 8_000_000;
+const MAX_IMAGE_VARIANTS_PER_ID = 2;
 const text = value => ({ type: 'text', text: value });
 
 function attachmentNote(kind, ref, reason) {
@@ -33,7 +35,7 @@ export function setImageResizeNotice(notices, block, ref, image) {
   if (notice !== undefined) notices?.set(block, notice);
 }
 
-async function attachmentBlock(block, current, { attachments, capabilities, signal, budget, notices }) {
+async function attachmentBlock(block, current, { attachments, capabilities, signal, budget, notices, images }) {
   const { attachment: ref, type } = block;
   if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
     throw new TypeError('Expected a durable DSH attachment reference.');
@@ -47,6 +49,16 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
     if (typeof attachments?.readImageRequest !== 'function') return note('host image reader unavailable');
     if (!maxBytes) return note('prompt attachment budget exhausted');
     const target = promptImageTarget(maxBytes);
+    const cached = images.get(ref.attachmentId)?.find(entry =>
+      entry.maxBytes === maxBytes && isDeepStrictEqual(entry.ref, ref));
+    if (cached) {
+      signal?.throwIfAborted();
+      budget.remaining -= cached.bytes;
+      const projected = { type: 'image', mimeType: cached.mimeType, data: cached.data };
+      if (cached.notice !== undefined) notices?.set(projected, cached.notice);
+      return projected;
+    }
+    const cachedRef = structuredClone(ref);
     let image;
     try {
       image = await attachments.readImageRequest(ref, target, signal);
@@ -63,8 +75,14 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
     }
     if (image.data.byteLength > maxBytes) return note('image exceeds the prompt attachment budget');
     budget.remaining -= image.data.byteLength;
-    const projected = { type: 'image', mimeType: image.mediaType, data: Buffer.from(image.data).toString('base64') };
+    const data = Buffer.from(image.data).toString('base64');
+    const projected = { type: 'image', mimeType: image.mediaType, data };
     setImageResizeNotice(notices, projected, ref, image);
+    const variants = images.get(ref.attachmentId) ?? [];
+    if (variants.length >= MAX_IMAGE_VARIANTS_PER_ID) variants.shift();
+    variants.push({ ref: cachedRef, maxBytes, bytes: image.data.byteLength,
+      mimeType: image.mediaType, data, notice: notices?.get(projected) });
+    images.set(ref.attachmentId, variants);
     return projected;
   }
 
@@ -250,7 +268,8 @@ export async function buildPrompt(messages, {
   const plain = messages.length === 1 && current === 0;
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
-  const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT }, notices: new Map() };
+  const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT },
+    notices: new Map(), images: new Map() };
   // Only a validated, still-unsent tail can hold several current real user requests.
   // A positive boundary keeps prior answered history historical during a fallback replay.
   // A trailing developer tool update was already strictly validated by requestUserIndex;
