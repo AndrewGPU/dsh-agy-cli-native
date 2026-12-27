@@ -4,14 +4,14 @@ import { openSession } from '../models.js';
 
 const model = (value, name = value) => ({ value, name });
 
-function fakeRpc(onSet) {
+function fakeRpc(onSet, session = undefined) {
   const calls = [];
   const rpc = {
     calls, closed: false,
     async request(method, params, options = {}) {
       calls.push({ method, params, timeoutMs: options.timeoutMs, signal: options.signal });
       if (method === 'initialize') return { protocolVersion: 1, agentCapabilities: {} };
-      if (method === 'session/new') return {
+      if (method === 'session/new') return session ?? {
         sessionId: 'fake-session',
         configOptions: [{
           id: 'model', type: 'select', currentValue: 'fake-fast',
@@ -111,5 +111,25 @@ test('caller abort, closed rpc, transport and -32800 remain fatal for catalog pr
     });
     const failing = await openSession(rpc, { cwd: '/tmp' });
     await assert.rejects(failing.discoverCatalog(new AbortController().signal, { probeTimeoutMs: 25 }), { code });
+  }
+});
+
+test('select distinguishes an empty model catalog from a missing requested model without selecting or prompting', async () => {
+  const cases = [
+    [{ sessionId: 'empty', configOptions: [] }, 'AGY_EMPTY_CATALOG'],
+    [{ sessionId: 'legacy-empty', models: { availableModels: [] } }, 'AGY_EMPTY_CATALOG'],
+    [{ sessionId: 'missing', configOptions: [{
+      id: 'model', type: 'select', currentValue: 'fake-fast', options: [model('fake-fast')],
+    }] }, 'AGY_MODEL_UNAVAILABLE'],
+    [{ sessionId: 'legacy-missing', models: {
+      currentModelId: 'fake-fast', availableModels: [{ modelId: 'fake-fast', name: 'fake-fast' }],
+    } }, 'AGY_MODEL_UNAVAILABLE'],
+  ];
+  for (const [config, code] of cases) {
+    const rpc = fakeRpc(() => assert.fail('must not change the selected model'), config);
+    const session = await openSession(rpc, { cwd: '/tmp' });
+    await assert.rejects(session.select('missing-model', undefined, new AbortController().signal), { code });
+    assert.deepEqual(rpc.calls.map(call => call.method), ['initialize', 'session/new'],
+      'a rejected model must not send a selection or prompt request');
   }
 });

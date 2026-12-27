@@ -293,7 +293,11 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     signal?.throwIfAborted();
     const expectedModel = model ?? activeModel;
     if (model !== undefined) {
-      if (!modelChoices(session).has(model)) {
+      const available = modelChoices(session);
+      if (!available.has(model)) {
+        if (available.size === 0) {
+          throw error('AGY_EMPTY_CATALOG', 'Antigravity CLI did not advertise any models.');
+        }
         throw error('AGY_MODEL_UNAVAILABLE', 'The requested model is not selectable in the local agy CLI session.');
       }
       const option = configModel(session);

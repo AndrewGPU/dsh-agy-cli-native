@@ -444,6 +444,11 @@ test('MCP acknowledges authenticated roots notifications without listing or gran
   const request = await f.post({ method, id: 0 });
   assert.equal(request.status, 200);
   assert.equal((await request.json()).error.code, -32601);
+  for (const params of [undefined, {}, { requestId: null }, { requestId: true }, { requestId: 1.5 }, { requestId: {} }])
+    assert.equal((await f.post({ method: 'notifications/cancelled', ...(params === undefined ? {} : { params }) })).status, 400);
+  const cancelled = await f.post({ method: 'notifications/cancelled', params: { requestId: 'id' } });
+  assert.deepEqual([cancelled.status, await cancelled.text()], [202, '']);
+  assert.equal((await f.post({ method: 'notifications/cancelled', params: { requestId: 0 } })).status, 202);
   for (const notification of ['notifications/initialized', method]) {
     const response = await f.post({ method: notification });
     assert.equal(response.status, 202);
@@ -451,10 +456,44 @@ test('MCP acknowledges authenticated roots notifications without listing or gran
   }
   assert.equal(f.bridge.listed, false);
   assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
+  assert.equal((await f.post({ method: 'notifications/cancelled', params: { requestId: 1 } })).status, 202);
+  assert.equal(f.bridge.listed, true, 'attached discovery is not retracted');
   assert.equal((await f.call()).isError, true);
   f.authorize();
   assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'ok' }] });
   assert.equal(f.calls.length, 1);
+});
+
+test('MCP preload cancellation blocks only a matched list until a newer list confirms', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  const cancel = requestId => f.post({ method: 'notifications/cancelled', params: { requestId } });
+  const list = async id => (await (await f.post({ id, method: 'tools/list', params: {} })).json()).result.tools.map(tool => tool.name);
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.deepEqual([(await cancel(7)).status, await list(7)], [202, ['allowed', 'duplicate']]);
+  assert.equal(f.bridge.listed, false, 'cancellation before the reply prevents confirmation');
+  assert.equal(f.bridge.attach('acp-a'), false, 'cancelled discovery cannot attach');
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.deepEqual(await list(7), ['allowed', 'duplicate']);
+  assert.equal(await f.bridge.waitListed(0), true, 'another lease does not inherit the cancellation');
+  assert.deepEqual(await list(8), ['allowed', 'duplicate']);
+  assert.deepEqual([(await cancel(8)).status, f.bridge.listed], [202, true], 'withdrawing 8 keeps 7 confirmed');
+  assert.deepEqual([(await cancel('other')).status, f.bridge.listed], [202, true], 'an unrelated id cannot retract a valid list');
+  assert.deepEqual([(await cancel(7)).status, f.bridge.listed], [202, false], 'withdrawing 7 leaves no confirmation');
+  assert.equal(f.bridge.attach('acp-a'), false, 'waitListed success does not authorize attach');
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.deepEqual([(await cancel('unrelated')).status, f.bridge.attach('acp-a')], [202, true], 'an unrelated cancellation keeps a lazy attach');
+  f.bridge.unbind();
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.deepEqual(await list(9), ['allowed', 'duplicate']);
+  assert.deepEqual([(await cancel(9)).status, f.bridge.listed], [202, false]);
+  assert.deepEqual(await list(10), ['allowed', 'duplicate']);
+  assert.deepEqual([f.bridge.listed, f.bridge.attach('acp-a')], [true, true], 'a newer valid list restores discovery');
+  f.bridge.unbind();
+  assert.equal(f.bridge.bind(f.options), true);
+  for (let id = 0; id < 65; id++) assert.equal((await cancel(`unknown-${id}`)).status, 202);
+  assert.deepEqual(await list(11), ['allowed', 'duplicate']);
+  assert.equal(f.bridge.listed, true, 'bounded unknown cancellations do not suppress a valid list');
 });
 
 test('short MCP names fit the agy wire limit and stay scoped to one bridge', deadline, async t => {

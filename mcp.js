@@ -1,10 +1,11 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
 import { setImageResizeNotice, withImageResizeNotices } from './messages.js';
 
 const PROVIDER = 'agy-cli-native';
 const MAX_TOOL_CALLS = 256;
+const MAX_DISCOVERY_ENTRIES = 64;
 const TOOL_STATES = new Set(['pending', 'in_progress', 'completed', 'failed']);
 const TOKEN = 'x-dsh-mcp-token';
 const BODY_LIMIT = 1024 * 1024;
@@ -16,6 +17,12 @@ const VERSIONS = new Set(['2025-11-25', '2025-06-18', '2025-03-26']);
 const own = (object, key) => Object.hasOwn(object, key);
 const record = value => value != null && typeof value === 'object' && !Array.isArray(value);
 const string = value => typeof value === 'string' && value.length !== 0;
+const requestKey = value => createHash('sha256').update(JSON.stringify(value)).digest('base64url');
+const remember = (set, key) => {
+  if (set.has(key)) return;
+  if (set.size >= MAX_DISCOVERY_ENTRIES) set.delete(set.values().next().value);
+  set.add(key);
+};
 
 function stepDeclarations(agent, toolStep, toolSet) {
   if (toolSet !== undefined && typeof toolSet?.view !== 'function') return;
@@ -514,6 +521,8 @@ export async function createBridge(ctx, toolContext) {
       current.signal.removeEventListener('abort', current.onAbort);
       current.revocation.abort();
       current.seen.clear();
+      current.confirmed.clear();
+      current.cancelled.clear();
       current.listedWait?.(false);
     }
   }
@@ -563,7 +572,8 @@ export async function createBridge(ctx, toolContext) {
     compactLargeCatalog(tools, wireDelta);
     const current = { request: { provider, sessionId, purpose, signal: options.signal }, context,
       tools, wireTools, seen: new Map(), grantSequence: 0, acpSessionId, adapterSignal, signal,
-      listed: false, withdrawn: tools.size < requested, listedWait: undefined,
+      listed: undefined, confirmed: new Set(), cancelled: new Set(),
+      withdrawn: tools.size < requested, listedWait: undefined,
       revocation: new AbortController(), onAbort: () => {
         if (lease === current) unbind();
       } };
@@ -587,7 +597,8 @@ export async function createBridge(ctx, toolContext) {
       return false;
     }
     acpSession = acpSessionId;
-    if (!listedTools(current).length || !live(current)) {
+    // undefined: no discovery yet; false: only a cancelled list remains.
+    if (!listedTools(current).length || !live(current) || current.listed === false) {
       unbind();
       return false;
     }
@@ -599,6 +610,14 @@ export async function createBridge(ctx, toolContext) {
   function live(current) {
     return current && lease === current && !current.signal.aborted &&
       toolContext.get(current.request) === current.context;
+  }
+
+  function cancelPreload(current, requestId, preload) {
+    if (!preload || !live(current)) return;
+    const key = requestKey(requestId);
+    remember(current.cancelled, key);
+    if (!current.confirmed.delete(key) || current.acpSessionId !== undefined) return;
+    current.listed = current.confirmed.size > 0;
   }
 
   function waitListed(timeoutMs) {
@@ -768,6 +787,7 @@ export async function createBridge(ctx, toolContext) {
     // must never inherit authorization from a replacement lease.
     const current = lease;
     const grantSequence = current?.grantSequence;
+    const preload = !!current && current.acpSessionId === undefined;
     const requestSignal = abortsFor(req, res);
     const reject = status => send(res, status, undefined, true);
     const supplied = req.headers[TOKEN];
@@ -797,11 +817,17 @@ export async function createBridge(ctx, toolContext) {
     }
     if (id === undefined) {
       if (message.method === 'notifications/initialized' || message.method === 'notifications/roots/list_changed') return send(res, 202);
+      if (message.method === 'notifications/cancelled' && record(message.params) &&
+          (typeof message.params.requestId === 'string' || Number.isSafeInteger(message.params.requestId))) {
+        cancelPreload(current, message.params.requestId, preload);
+        return send(res, 202);
+      }
       return reject(400);
     }
     const { method, params } = message;
     let reply;
     let listed = false;
+    let listedKey;
     try {
       switch (method) {
         case 'initialize':
@@ -816,6 +842,13 @@ export async function createBridge(ctx, toolContext) {
         case 'tools/list': {
           const tools = listedTools(current);
           listed = tools.length > 0;
+          if (preload && live(current)) {
+            listedKey = requestKey(id);
+            if (current.cancelled.has(listedKey)) {
+              listed = false;
+              if (current.acpSessionId === undefined && current.confirmed.size === 0) current.listed = false;
+            }
+          }
           reply = { result: { tools } };
           break;
         }
@@ -829,6 +862,7 @@ export async function createBridge(ctx, toolContext) {
       const delivered = send(res, 200, { jsonrpc: '2.0', id, ...reply });
       if (listed && delivered && live(current) && !current.withdrawn) {
         current.listed = true;
+        if (preload) remember(current.confirmed, listedKey);
         current.listedWait?.(true);
       }
     }

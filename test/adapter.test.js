@@ -307,10 +307,15 @@ test('verified incremental batch keeps new real user images current but never re
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
   const reads = [], human = content => ({ role: 'user', source: { kind: 'user' }, content });
   const text = value => human([{ type: 'text', text: value }]);
-  const photo = attachmentId => human([{ type: 'image', attachment: { attachmentId, name: attachmentId } }]);
-  const ctx = { get: name => name === 'attachments' ? { readImageRequest({ attachmentId }) { reads.push(attachmentId);
-    return { data: Uint8Array.of(1), mediaType: 'image/png' }; } } : undefined };
-  await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } }); continue; }
+  const image = id => ({ type: 'image', attachment: { attachmentId: id, name: id } });
+  const file = id => ({ type: 'file', attachment: { attachmentId: id, name: id, bytes: 3 } });
+  const photo = id => human([image(id)]);
+  const ctx = { get: name => name === 'attachments' ? {
+    readImageRequest({ attachmentId }) { reads.push(attachmentId); return { data: Uint8Array.of(1), mediaType: 'image/png' }; },
+    async *readFileStream({ attachmentId }) { reads.push(attachmentId); yield Uint8Array.of(1, 2, 3); },
+  } : undefined };
+  await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: {
+    promptCapabilities: { image: true, embeddedContext: true } } }); continue; }
   if (method === 'session/prompt') { chunk('message', 'reply'); respond({ stopReason: 'end_turn' }); }`,
   async ({ stream, transcript }) => {
     const old = photo('old'), reply = message('assistant', 'reply');
@@ -362,6 +367,43 @@ test('verified incremental batch keeps new real user images current but never re
     assert.match(replayed[2], /\[image "model": historical attachment; bytes not replayed\]/);
     assert.match(replayed[3], /\[image "tools": historical attachment; bytes not replayed\]/);
     assert.match(replayed[3], /tool-addition "lookup"; no ACP tool configuration change/);
+
+    // A bare RequestUserInput and its persisted user share verified history; a mixed new tail stays current.
+    const bareContent = [image('bare-image'), { type: 'text', text: 'bare question' }];
+    await collect(stream('', { sessionId: 'input-form', messages: [{ role: 'user', content: bareContent }] }));
+    const persisted = { role: 'user', id: 'persisted-input', source: { kind: 'user' }, content: bareContent };
+    const mixedTail = { role: 'user', content: [image('mixed-image'), file('mixed-file'), { type: 'text', text: 'earlier bare' }] };
+    const latestTail = { role: 'user', content: [image('latest-image'), { type: 'text', text: 'latest bare' }] };
+    const verifiedTail = [persisted, reply, mixedTail, photo('marked-image'), latestTail];
+    const beforeTail = reads.length;
+    await collect(stream('', { sessionId: 'input-form', messages: verifiedTail }));
+    const formPrompts = (await transcript()).filter(row => row.method === 'session/prompt').slice(-2);
+    assert.equal(formPrompts[1].pid, formPrompts[0].pid, 'persisted bare input reuses the verified session');
+    assert.deepEqual(reads.slice(beforeTail), ['latest-image', 'mixed-image', 'mixed-file', 'marked-image']);
+    assert.equal(formPrompts[1].prompt.filter(part => part.type === 'image').length, 3);
+    assert.deepEqual(formPrompts[1].prompt.filter(part => part.type === 'resource').map(part => part.resource.uri), ['dsh-attachment:mixed-file']);
+    assert.doesNotMatch(formPrompts[1].prompt.map(part => part.text ?? '').join(''), /bare question|historical attachment/);
+
+    await collect(stream('', { sessionId: 'input-form', messages: [
+      { ...persisted, content: [{ type: 'text', text: 'changed bare' }] }, reply, mixedTail,
+      photo('marked-image'), latestTail, reply, { role: 'user', content: [{ type: 'text', text: 'next' }] },
+    ] }));
+    const tampered = (await transcript()).filter(row => row.method === 'session/prompt').at(-1);
+    assert.notEqual(tampered.pid, formPrompts[1].pid, 'changed persisted input must cold-rebuild');
+    assert.match(tampered.prompt.map(part => part.text ?? '').join(''), /\[Past user\]\nchanged bare/);
+
+    const blocked = (extra, id) => ({ role: 'user', ...extra, content: [image(id), { type: 'text', text: id }] });
+    const verified = [...messages, reply, photo('next'), text('last'), reply];
+    await collect(stream('', { messages: [...verified, blocked({ source: null }, 'bad-source'), photo('current-one')] }));
+    await collect(stream('', { messages: [...verified, blocked({ source: null }, 'bad-source'), photo('current-one'), reply,
+      blocked({ id: 'would-be-user' }, 'bad-id'), photo('current-two')] }));
+    const blockedPrompts = (await transcript()).filter(row => row.method === 'session/prompt').slice(-2);
+    assert.deepEqual(reads.slice(-2), ['current-one', 'current-two'],
+      'invalid source and id-only input must not activate tail attachments');
+    for (const [index, id] of ['bad-source', 'bad-id'].entries()) {
+      assert.match(blockedPrompts[index].prompt.map(part => part.text ?? '').join(''),
+        new RegExp(`\\[image "${id}": historical attachment; bytes not replayed\\]`));
+    }
   }, ctx, { trace: true });
 });
 

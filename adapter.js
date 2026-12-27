@@ -547,6 +547,14 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   function projectedSource(message) {
     if (message.role !== 'user') return;
     const source = message.source;
+    // DSH's one-request RequestUserInput has exactly its own role and content,
+    // with no identity or source metadata. Only that strict shape is a real
+    // user; erased or malformed metadata must stay distinguishable from it.
+    if (source === undefined && message.id === undefined) {
+      const keys = Reflect.ownKeys(message);
+      if (keys.length === 2 && keys.includes('role') && keys.includes('content')
+          && Array.isArray(message.content)) return { kind: 'user' };
+    }
     if (!source || typeof source !== 'object' || Array.isArray(source)) return;
     const { kind, form } = source;
     if (typeof kind !== 'string' || (form !== undefined && typeof form !== 'string')) return;
