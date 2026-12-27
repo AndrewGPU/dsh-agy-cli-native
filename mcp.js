@@ -227,10 +227,20 @@ function compactSchema(schema, depth = 0) {
 // Large MCP catalogs exceed agy's eager tool budget, which drops the largest
 // tools first. The byte threshold is heuristic, not an exact token count.
 function compactLargeCatalog(tools, wireDelta) {
+  const deduped = new Set();
+  for (const tool of tools.values()) {
+    const schema = tool.inputSchema;
+    if (own(schema, 'description') && typeof schema.description === 'string' &&
+        schema.description === tool.description) {
+      delete schema.description;
+      deduped.add(tool);
+    }
+  }
   const bytes = Buffer.byteLength(JSON.stringify([...tools.values()]));
   if (Math.max(bytes, bytes + wireDelta) <= CATALOG_COMPACT_BYTES) return;
   for (const tool of tools.values()) {
-    if (!KEEP_FULL_TOOLS.has(tool.name)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
+    // A deduped tool must keep its sole, complete top-level description.
+    if (!KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
     tool.inputSchema = compactSchema(tool.inputSchema);
   }
 }
@@ -558,11 +568,12 @@ export async function createBridge(ctx, toolContext) {
     let serial = 0;
     for (const tool of tools.values()) {
       let name = tool.name;
-      if (name.length > nameLimit) {
+      if (name.length > nameLimit || name.includes('.')) {
+        const base = name.replace(/\./g, '_');
         // Reserve every host name, even later declarations. The suffix is unique per lease.
         do {
           const suffix = `_${++serial}`;
-          name = tool.name.slice(0, nameLimit - suffix.length) + suffix;
+          name = base.slice(0, nameLimit - suffix.length) + suffix;
         } while (context.declarations.has(name));
       }
       const wireName = wirePrefix + name;
@@ -662,7 +673,8 @@ export async function createBridge(ctx, toolContext) {
     const listed = [];
     for (const [wireName, tool] of current.wireTools) {
       if (!available(current, tool.name, registry, view, definitions)) continue;
-      listed.push(tool.name.length <= nameLimit ? tool : { ...tool, name: wireName.slice(wirePrefix.length) });
+      const name = wireName.slice(wirePrefix.length);
+      listed.push(name === tool.name ? tool : { ...tool, name });
     }
     return listed;
   }

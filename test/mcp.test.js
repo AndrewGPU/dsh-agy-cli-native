@@ -549,6 +549,36 @@ test('oversize MCP names require the exact alias but execute and revoke by host 
   assert.equal(f.observe(f.makeCall({ name: wire(alias) })), false);
 });
 
+test('dotted MCP names use unique safe aliases and execute by host name', deadline, async t => {
+  const f = await fixture(t);
+  const longName = `namespace.${'x'.repeat(52)}`;
+  const names = ['a.b', 'a_b', 'a_b_1', longName];
+  f.options.tools = names.map(name => {
+    const tool = schema(name);
+    f.visible.set(name, tool);
+    f.toolStep.declarations.push(tool);
+    return tool;
+  });
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const [dotted, safe, safeAlias, longAlias] = await f.list();
+  assert.equal(new Set([dotted, safe, safeAlias, longAlias]).size, 4);
+  assert.deepEqual([safe, safeAlias], ['a_b', 'a_b_1'], 'existing real names remain unchanged');
+  const wire = name => `mcp_${f.bridge.server.name}_${name}`;
+  assert.ok([dotted, longAlias].every(name => /^[A-Za-z0-9_-]+$/.test(name) && wire(name).length <= 64));
+  assert.equal(wire(longAlias).length, 64);
+  f.authorize(dotted);
+  assert.equal((await f.call(safe)).isError, true, 'another alias cannot spend the dotted tool grant');
+  assert.deepEqual(await f.call(dotted), { content: [{ type: 'text', text: 'ok' }] });
+  f.authorize(longAlias);
+  assert.equal((await f.call(longName)).isError, true);
+  assert.deepEqual(await f.call(longAlias), { content: [{ type: 'text', text: 'ok' }] });
+  assert.deepEqual(f.calls.map(input => input.calls[0].name), ['a.b', longName]);
+  f.visible.delete('a.b');
+  assert.deepEqual(await f.list(), [safe, safeAlias, longAlias]);
+  assert.equal(f.observe(f.makeCall({ name: wire(dotted) })), false);
+});
+
 test('bridge listed requires an authenticated nonempty live list in this lease', deadline, async t => {
   const f = await fixture(t);
   assert.equal(f.bridge.listed, false);
@@ -716,6 +746,34 @@ test('large tool lists compact descriptions only in projection', deadline, async
   assert.deepEqual(f.allowed.parameters, original);
   f.authorize();
   assert.deepEqual(await f.call('allowed'), { content: [{ type: 'text', text: 'ok' }] });
+});
+
+test('catalog dedupe is exact, before the budget, and preserves the top-level description', deadline, async t => {
+  const f = await fixture(t);
+  const cases = [
+    ['whitespace', 'Keep.', 'Keep. '],
+    ['duplicated under budget', `Lead. ${'detail. '.repeat(4096)}Never expose secrets.`, undefined],
+    ['duplicated over budget', `Lead. ${'detail. '.repeat(8192)}Never expose secrets.`, undefined],
+  ];
+  for (const [label, description, schemaDescription] of cases) {
+    f.allowed.description = description;
+    f.allowed.parameters = { type: 'object', ...(schemaDescription === undefined ? { description } : { description: schemaDescription }),
+      properties: { field: { type: 'string', description: 'field info', minLength: 1 } } };
+    const original = structuredClone(f.allowed.parameters);
+    f.options.tools = [f.allowed];
+    await f.assemble();
+    assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+    const [listed] = (await f.request('tools/list')).tools;
+    const compact = label === 'duplicated over budget';
+    assert.equal(listed.description, description, label);
+    assert.deepEqual(listed.inputSchema, {
+      type: 'object',
+      ...(label === 'whitespace' ? { description: schemaDescription } : {}),
+      properties: { field: { type: 'string', ...(compact ? {} : { description: 'field info' }), minLength: 1 } },
+    }, label);
+    assert.equal(f.allowed.description, description, label);
+    assert.deepEqual(f.allowed.parameters, original, label);
+  }
 });
 
 test('catalog guard counts ACP wire-name delta at the 60 KiB boundary', deadline, async t => {

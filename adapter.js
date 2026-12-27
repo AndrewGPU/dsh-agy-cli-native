@@ -145,7 +145,7 @@ function outputLimitLowered(session, options) {
 // Only a whole end-turn notice counts; ordinary prose mentioning 429 does not.
 function isUpstreamErrorNotice(text) {
   const value = text.trim();
-  if (!value || value.length > 2048 || /[\r\n]/.test(value)) return false;
+  if (!value || value.length > 2048) return false;
   const code = '(?:RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|QUOTA_EXCEEDED)';
   const reason = '(?:quota(?:\\s+exceeded)?|rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded|(?:too\\s+)?many\\s+requests|resource[\\s_-]*exhausted|http\\s+429|status\\s+429|429(?:\\s+too\\s+many\\s+requests)?)';
   const token = `(?:${code}|${reason})`;
@@ -153,6 +153,9 @@ function isUpstreamErrorNotice(text) {
   const paren = '(?:\\s*\\(\\s*429\\s*\\))?';
   const warning = '(?:⚠\\uFE0F?\\s*)?';
   const attemptNotice = /^⚠\uFE0F?\s*API error \(attempt [1-9]\d*\):\s*(?:RESOURCE_EXHAUSTED \(code 429\): Resource has been exhausted(?: \(e\.g\. check quota\)\.|\.\.\.|\.)|UNAUTHENTICATED \(code 401\): Token expired\.)$/i;
+  if (/[\r\n]/.test(value)) {
+    return value.split(/[\r\n]+/).every(line => !line.trim() || attemptNotice.test(line.trim()));
+  }
   return new RegExp(`^(?:⚠\\uFE0F?\\s*)?API\\s+error\\s*[:：-]\\s*${list}${paren}\\s*[.!]?$`, 'i').test(value)
     || attemptNotice.test(value)
     || new RegExp(`^${code}(?:\\s*[:：-]\\s*${list})?${paren}\\s*[.!]?$`, 'i').test(value)
@@ -726,7 +729,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           try {
             // The previous turn's server is gone. Make a fresh, request-scoped
             // server and authorize it only while ACP reattaches to this session.
-            await attach(server => entry.session.resume([server], scoped));
+            // A session whose resume was explicitly missing and whose load
+            // verified the replay stays on load without probing resume again.
+            await attach(server => entry.resumeMissing
+              ? entry.session.load([server], scoped)
+              : entry.session.resume([server], scoped));
           } catch (error) {
             // Only the CLI's explicit refusal of this session/resume may retry
             // the same ACP session with load. Never after cancellation, changed
@@ -734,6 +741,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             if (error?.code !== 'RPC_REJECTED' || entry.rpc.closed ||
                 typeof entry.session.load !== 'function' ||
                 (error.rpcCode !== -32601 && (error.rpcCode !== -32603 || error.rpcLoadHint !== true))) throw error;
+            // A remembered load failure is never retried as another load.
+            if (entry.resumeMissing === true) throw error;
             checkLive(scoped);
             if (entry.bridge?.withdrawn || toolContext.get(request.options) !== request.context) {
               throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
@@ -746,6 +755,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
             if (entry.rpc.closed) throw error;
             await attach(server => entry.session.load([server], scoped));
+            if (error.rpcCode === -32601) entry.resumeMissing = true;
           }
           if (!entry.rpc.closed && !entry.bridge.listed && !entry.bridge.withdrawn) {
             // The resumed CLI can deliver its first tool list just after ACP confirms.

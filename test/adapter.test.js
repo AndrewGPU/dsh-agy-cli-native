@@ -1489,7 +1489,7 @@ function resumeToolHost(extra) {
     ctx: { on(event, callback) { if (event === 'system-prompt/assemble') assemble = callback; return () => {}; },
       get: name => name === 'attachments' ? { readImageRequest({ attachmentId }) {
         reads.push(attachmentId);
-        return { data: Uint8Array.of(1), mediaType: 'image/png' };
+        return { data: Uint8Array.of(attachmentId === 'current' ? 2 : 1), mediaType: 'image/png' };
       }, async *readFileStream({ attachmentId }) { fileReads.push(attachmentId); } } : services[name] },
     async bind(signal, declarations = declared) {
       assert.ok(assemble);
@@ -1501,8 +1501,10 @@ function resumeToolHost(extra) {
 }
 
 const fallbackCases = {
-  'fallback-method': { methods: ['session/resume', 'session/load'], code: -32601 },
-  'fallback-read': { methods: ['session/resume', 'session/load'], code: -32603,
+  'fallback-method': { methods: ['session/resume', 'session/load', 'session/load'], code: -32601 },
+  'fallback-method-reuse-missing': { methods: ['session/resume', 'session/load', 'session/load'], code: -32601,
+    loadMissingAt: 3 },
+  'fallback-read': { methods: ['session/resume', 'session/load', 'session/resume', 'session/load'], code: -32603,
     message: 'Failed to read session fake-session; retry, or load it with session/load' },
   'fallback-mismatch': { methods: ['session/resume'], code: -32603,
     message: 'Failed to read session other-session; retry, or load it with session/load' },
@@ -1549,8 +1551,9 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     'load-wrong-user': 'MCP load replay with a wrong user prompt cold-rebuilds once with complete history',
     'load-old-answer': 'MCP load replay with an old answer cold-rebuilds once with complete history',
     'load-image-mismatch': 'MCP load replay with a mismatched image fails closed and asks for re-attachment',
-    'fallback-method': 'MCP resume falls back once to session/load when the CLI reports the method missing',
-    'fallback-read': 'MCP resume falls back once to session/load for the CLI exact session read instruction',
+    'fallback-method': 'MCP resume falls back once to session/load and reuses load for this session when the method is missing',
+    'fallback-method-reuse-missing': 'MCP remembered direct load returning method missing cold-rebuilds once with complete history',
+    'fallback-read': 'MCP resume falls back once to session/load per turn for the CLI exact session read instruction',
     'fallback-mismatch': 'MCP resume does not fall back to session/load for a near-miss -32603 read error',
     'fallback-load-fail': 'MCP fallback load failure cold-rebuilds once with complete history',
     'fallback-unconfirmed': 'unconfirmed MCP fallback load cold-rebuilds once with complete history',
@@ -1566,6 +1569,8 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     const loadMode = mode.startsWith('load-');
     const fallbackCase = fallbackCases[mode];
     const replayMode = replayCases[mode] ?? 'first';
+    const thirdRound = ['fallback-method', 'fallback-read', 'fallback-method-reuse-missing'].includes(mode);
+    const thirdCold = mode === 'fallback-method-reuse-missing';
     const preRejected = ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
     const lateList = mode === 'delayed' || (withdrawnAt > 0 && !resumeReject);
     const awaitList = lateList || resumeReject || mode === 'peer-close';
@@ -1619,14 +1624,18 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       try { const response = await post(previous); oldRejected = response.status === 403 || response.status === 404; }
       catch { oldRejected = true; }
       if (!oldRejected) throw new Error('Old bridge remained accessible');
+      ${fallbackCase?.loadMissingAt ? `if (method === 'session/load' && attachIndex === ${fallbackCase.loadMissingAt}) {
+        send({ id, error: { code: -32601, message: 'Method not found' } });
+        continue;
+      }` : ''}
       if (method === 'session/load') {
         const replayMode = ${JSON.stringify(replayMode)};
         const replayText = (kind, text) => {
           for (let i = 0; i < text.length; i += 3)
             update(kind, { content: { type: 'text', text: text.slice(i, i + 3) } });
         };
-        const replayUser = mismatch => {
-          for (const part of memo.firstPrompt ?? []) {
+        const replayUser = (prompt, mismatch) => {
+          for (const part of prompt ?? []) {
             if (part?.type === 'text') replayText('user_message_chunk', part.text);
             else if (part?.type === 'image')
               update('user_message_chunk', { content: { type: 'image', mimeType: part.mimeType,
@@ -1636,10 +1645,13 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
           }
         };
         if (replayMode !== 'empty') {
-          if (replayMode === 'wrong-user') replayText('user_message_chunk', 'alpha');
-          else replayUser(replayMode === 'image-mismatch');
-          replayText('agent_message_chunk',
-            replayMode === 'old-answer' ? 'stale-replayed-answer' : memo.firstAnswer);
+          const turns = memo.turns ?? [];
+          for (let i = 0; i < turns.length; i++) {
+            if (replayMode === 'wrong-user') replayText('user_message_chunk', 'alpha');
+            else replayUser(turns[i].prompt, replayMode === 'image-mismatch');
+            replayText('agent_message_chunk',
+              replayMode === 'old-answer' && i === turns.length - 1 ? 'stale-replayed-answer' : turns[i].answer);
+          }
         }
         update('tool_call', { toolCallId: 'stale-tool-call', name: 'eligible', args: {}, rawInput: {}, status: 'pending' });
         update('tool_call_update', { toolCallId: 'stale-tool-call', status: 'completed' });
@@ -1668,13 +1680,12 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       continue;
     }
     if (method === 'session/prompt') {
-      if (!memo.firstPrompt) {
-        memo.firstPrompt = params.prompt;
-        memo.firstAnswer = params.prompt.some(part => part.text?.includes('beta')) ? 'visible-two' : 'visible-one';
-      }
+      const answer = params.prompt.some(part => part.text?.includes('gamma')) ? 'visible-three'
+        : params.prompt.some(part => part.text?.includes('beta')) ? 'visible-two' : 'visible-one';
+      (memo.turns ??= []).push({ prompt: params.prompt, answer });
       if (${effortMode} && params.prompt.some(part => part.text?.includes('beta')) && (model !== 'fake-pro' || effort !== '${expectedEffort}'))
         throw new Error('Wrong final model or effort: ' + model + ':' + effort);
-      chunk('message', params.prompt.some(part => part.text?.includes('beta')) ? 'visible-two' : 'visible-one');
+      chunk('message', answer);
       respond({ stopReason: 'end_turn' });
       continue;
     }`, async ({ stream, transcript }) => {
@@ -1683,7 +1694,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       const tools = [structuredClone(host.tool), ...(withdrawnAt ? [structuredClone(host.extra)] : [])];
       const toolHistory = { tools: [{ ...structuredClone(host.tool), name: 'retired' }],
         updates: [{ messageId: 'change', additions: structuredClone(tools) }] };
-      const input = ['unconfirmed', 'load-only', 'load-image-mismatch'].includes(mode)
+      const input = ['unconfirmed', 'load-only', 'load-image-mismatch', 'fallback-method'].includes(mode)
         ? [{ role: 'user', source: { kind: 'user' }, content: [
           { type: 'image', attachment: { attachmentId: 'old' } },
           ...(mode === 'load-only' ? [{ type: 'file', attachment: { attachmentId: 'empty', bytes: 0 } }] : []),
@@ -1737,6 +1748,21 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       assert.deepEqual(second.filter(event => event.type === 'text-delta' || event.type === 'reasoning-delta')
         .map(event => [event.type, event.text]), [['text-delta', 'visible-two']]);
       assert.deepEqual(second.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+      const thirdInput = mode === 'fallback-method'
+        ? { role: 'user', source: { kind: 'user' }, content: [
+          { type: 'image', attachment: { attachmentId: 'current', name: 'current' } }, { type: 'text', text: 'gamma' }] }
+        : user('gamma');
+      if (thirdRound) {
+        const thirdSignal = new AbortController().signal;
+        await host.bind(thirdSignal);
+        const third = await collect(stream('gamma', {
+          signal: thirdSignal, ...structuredClone({ tools, toolHistory }),
+          messages: [...history, message('assistant', 'visible-two'), thirdInput],
+        }));
+        assert.deepEqual(third.filter(event => event.type === 'text-delta' || event.type === 'reasoning-delta')
+          .map(event => [event.type, event.text]), [['text-delta', 'visible-three']]);
+        assert.deepEqual(third.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+      }
       const rows = await transcript();
       const opens = rows.filter(row => row.method === 'session/new');
       const resumes = rows.filter(row => row.method === 'session/resume');
@@ -1744,11 +1770,11 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       const prompts = rows.filter(row => row.method === 'session/prompt');
       assert.deepEqual(rows.filter(row => row.method === 'session/resume' || row.method === 'session/load')
         .map(row => row.method), attachMethods, 'attachments follow the advertised and rejected path');
-      assert.equal(prompts.length, 2, 'no speculative or duplicate prompt');
+      assert.equal(prompts.length, thirdRound ? 3 : 2, 'no speculative or duplicate prompt');
       const cold = !['confirmed', 'delayed', 'no-effort', 'effort-switch', 'effort-restore', 'load-only',
-        'fallback-method', 'fallback-read'].includes(mode);
-      assert.equal(opens.length, cold ? 2 : 1, 'cold rebuild exactly once on failed reattachment');
-      assert.equal(new Set(prompts.map(row => row.pid)).size, cold ? 2 : 1);
+        'fallback-method', 'fallback-read', 'fallback-method-reuse-missing'].includes(mode);
+      assert.equal(opens.length, cold || thirdCold ? 2 : 1, 'cold rebuild exactly once on failed reattachment');
+      assert.equal(new Set(prompts.map(row => row.pid)).size, cold || thirdCold ? 2 : 1);
       if (!preRejected) assert.equal((loadMode ? loads : resumes)[0].pid, prompts[0].pid);
       if (fallbackCase && loads.length) {
         assert.equal(loads[0].pid, prompts[0].pid, 'fallback load stays on the same CLI');
@@ -1767,6 +1793,28 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       assert.equal(firstText.split(guidance).length, 2);
       assert.equal(secondText.split(guidance).length, 2);
       assert.match(secondText, /beta/);
+      if (thirdRound) {
+        const thirdText = prompts[2].prompt.map(part => part.text ?? '').join('');
+        assert.match(thirdText, /gamma/);
+        if (thirdCold) {
+          assert.match(thirdText, /\[Past user\][\s\S]*alpha/);
+          assert.match(thirdText, /\[Past assistant\][\s\S]*visible-one/);
+          assert.match(thirdText, /beta/);
+          assert.match(thirdText, /visible-two/);
+        } else {
+          assert.doesNotMatch(thirdText, /\[Past user\]|\[Past assistant\]|alpha|visible-one|visible-two/);
+        }
+        assert.doesNotMatch(thirdText, /stale-replayed-answer|stale-tool-call/);
+        if (mode === 'fallback-method') {
+          assert.deepEqual(host.reads, ['old', 'current'], 'each current image is read once');
+          assert.deepEqual(prompts[0].prompt.filter(part => part.type === 'image'),
+            [{ type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
+          assert.equal(prompts[1].prompt.filter(part => part.type === 'image').length, 0,
+            'replayed old image is not re-sent on the second prompt');
+          assert.deepEqual(prompts[2].prompt.filter(part => part.type === 'image'),
+            [{ type: 'image', mimeType: 'image/png', data: 'Ag==' }]);
+        }
+      }
       if (mode === 'confirmed') {
         assert.match(firstText, /retired/);
         assert.doesNotMatch(secondText, /retired/);
@@ -1800,11 +1848,15 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
 }
 
 test('rejects a whole upstream error notice on end_turn but keeps normal replies mentioning 429', fakeCliTest, async () => {
+  const quotaAttempt = '⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
+  const authAttempt = '⚠️ API error (attempt 2): UNAUTHENTICATED (code 401): Token expired.';
   const replies = {
     attemptprose: '⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.\nThen I finished the task.',
     attemptplain: 'API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.',
     attemptsame: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted. I switched to local data and verified all 12 rows.',
     attemptmismatch: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Token expired.',
+    attemptSequenceProse: `${quotaAttempt}\r\n\r\n${authAttempt}\nThen I retried and finished.`,
+    attemptSequenceUnknown: `${quotaAttempt}\r\n\r\n⚠ API error (attempt 2): RESOURCE_EXHAUSTED (code 500): backend overloaded`,
     usagePlain: '5-hour usage limit reached.',
     usageProse: '⚠ 5-hour usage limit reached. I switched providers and finished the task.',
     usageMultiline: '⚠ Out of AI credits\n\nThen I used local data.',
@@ -1817,8 +1869,9 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
   };
   const notices = {
     attempt: ['⚠️ API error (attempt 3): ', 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted...'],
-    quotaExact: ['⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).'],
-    authExact: ['⚠️ API error (attempt 2): UNAUTHENTICATED (code 401): Token expired.'],
+    attemptSequence: [`${quotaAttempt}\r\n\r\n`, authAttempt],
+    quotaExact: [quotaAttempt],
+    authExact: [authAttempt],
     usageLimit: ['⚠️ 5-hour usage limit reached. Resets in 2h10m.'],
     usageSplit: ['⚠ 5-hour third-party ', 'usage limit reached. Resets in 2h10m.'],
     streamSplit: ['⚠️ The stream was ', 'interrupted. Please continue the task you were working on.'],
