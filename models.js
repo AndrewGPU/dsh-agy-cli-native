@@ -252,7 +252,10 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       signal?.throwIfAborted();
       // The matching RPC response owns this config snapshot. Uncorrelated
       // session/update notifications (including late ones) cannot substitute.
-      if (!confirmedOption(reply, option.id, row.id) || configModel(reply)?.id !== option.id) continue;
+      if (!confirmedOption(reply, option.id, row.id) || configModel(reply)?.id !== option.id) {
+        incomplete = true;
+        continue;
+      }
       const metadata = reasoning(reply);
       if (metadata) row.reasoning = metadata;
     }
@@ -345,25 +348,24 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   let binarySent = false;
 
   function rememberTurn(prompt, assistantText) {
-    if (!loadable) return;
+    if (!canResume) return;
     if (!Array.isArray(prompt) || !text(assistantText)) {
-      loadSummary = null;
+      if (loadable) loadSummary = null;
       return;
     }
-    const next = loadSummary === null ? undefined : loadAccumulator(loadSummary);
+    const next = loadable && loadSummary !== null ? loadAccumulator(loadSummary) : undefined;
     for (const block of prompt) {
       if (block?.type === 'image' || block?.type === 'resource') binarySent = true;
       next?.add('user', block);
     }
+    if (!loadable) return;
     if (!next) return;
     next.add('agent', { type: 'text', text: assistantText });
     loadSummary = next.finish();
   }
 
   function replayFailure(message) {
-    const failure = error('AGY_LOAD_REPLAY_MISMATCH', message);
-    if (binarySent) failure.binaryAttachments = true;
-    return failure;
+    return error('AGY_LOAD_REPLAY_MISMATCH', message);
   }
 
   async function attach(method, mcpServers, signal) {
@@ -420,7 +422,6 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       throw configFailure('The local agy CLI did not confirm the resumed ACP model and reasoning effort.');
     }
     session = { ...session, configOptions: reply.configOptions };
-    return method === 'session/load' && binarySent ? { loadedAttachments: true } : undefined;
   }
 
   async function resume(mcpServers, signal) { return attach(attachMethod, mcpServers, signal); }
@@ -428,5 +429,5 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
 
   return { sessionId, capabilities, discoverCatalog, select, defaultEffort, confirmedEffort,
     ...(canResume ? { resume } : {}), ...(canLoadAfterResume ? { load } : {}),
-    ...(loadable ? { rememberTurn } : {}) };
+    ...(canResume ? { rememberTurn, hasBinaryAttachments: () => binarySent } : {}) };
 }

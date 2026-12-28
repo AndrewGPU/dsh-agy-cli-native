@@ -226,14 +226,26 @@ function compactSchema(schema, depth = 0) {
 
 // Large MCP catalogs exceed agy's eager tool budget, which drops the largest
 // tools first. The byte threshold is heuristic, not an exact token count.
+function hasLeadingDescription(text, description) {
+  if (typeof text !== 'string' || typeof description !== 'string' || !/\S/.test(description) ||
+      /\r?\n[ \t]*\r?\n/.test(description)) return false;
+  const blank = /\r?\n[ \t]*\r?\n/.exec(text);
+  return !!blank && blank.index === description.length && text.startsWith(description) &&
+    /\S/.test(text.slice(blank.index + blank[0].length));
+}
+
 function compactLargeCatalog(tools, wireDelta) {
   const deduped = new Set();
+  const leading = new Map();
   for (const tool of tools.values()) {
     const schema = tool.inputSchema;
     if (own(schema, 'description') && typeof schema.description === 'string' &&
         schema.description === tool.description) {
       delete schema.description;
       deduped.add(tool);
+    } else if (own(schema, 'description') && hasLeadingDescription(tool.description, schema.description)) {
+      leading.set(tool, schema.description);
+      delete schema.description;
     }
   }
   const bytes = Buffer.byteLength(JSON.stringify([...tools.values()]));
@@ -244,12 +256,10 @@ function compactLargeCatalog(tools, wireDelta) {
       if (!KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
       tool.inputSchema = compactSchema(tool.inputSchema);
     }
-    const schema = tool.inputSchema;
-    if (own(schema, 'description') && typeof schema.description === 'string' && /\S/.test(schema.description) &&
-        !/\r?\n[ \t]*\r?\n/.test(schema.description) && tool.description.startsWith(`${schema.description}\n\n`) &&
-        /\S/.test(tool.description.slice(schema.description.length + 2))) {
-      const { description: _dropped, ...rest } = schema;
-      tool.inputSchema = rest;
+    const schemaDescription = leading.get(tool);
+    if (compact && schemaDescription !== undefined && tool.description !== schemaDescription &&
+        !hasLeadingDescription(tool.description, schemaDescription)) {
+      tool.inputSchema = { description: schemaDescription, ...tool.inputSchema };
     }
   }
 }

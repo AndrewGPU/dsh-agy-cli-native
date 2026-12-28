@@ -66,6 +66,16 @@ test('model catalog probes time out independently and skip only that model', asy
   assert.equal(rpc.closed, false);
 });
 
+test('an unconfirmed successful probe marks only its model incomplete', async () => {
+  const rpc = fakeRpc(params => params.value === 'fake-reject'
+    ? { configOptions: configFor('fake-fast') } : { configOptions: configFor(params.value) });
+  const catalog = await (await openSession(rpc, { cwd: '/tmp' }))
+    .discoverCatalog(new AbortController().signal, { probeTimeoutMs: 100 });
+  assert.equal(catalog.incomplete, true);
+  assert.equal(catalog.models.find(row => row.id === 'fake-reject').reasoning, undefined);
+  assert.deepEqual(catalog.models.find(row => row.id === 'fake-pro').reasoning.efforts.map(e => e.id), ['careful', 'deep']);
+});
+
 test('RPC refusals and successful probes do not mark the catalog incomplete', async () => {
   const rejecting = fakeRpc(() => {
     throw Object.assign(new Error('not selectable'), { code: 'RPC_REJECTED', rpcCode: -32000 });

@@ -798,6 +798,11 @@ test('large tool lists compact descriptions only in projection', deadline, async
 test('catalog dedupe is exact, preserves safety text, and removes only a complete leading paragraph', deadline, async t => {
   const f = await fixture(t);
   const safety = 'Lead.\n\nUse this tool only after approval.\n\nNever expose secrets.';
+  const crlf = safety.replace(/\n\n/g, '\r\n\r\n');
+  const wrapped = 'Lead.\nUse this tool only after approval.\n\nNever expose secrets.';
+  const repeatedLead = 'Lead. '.repeat(5500);
+  const compactedLead = `Read files.\r\n\r\n${'detail. '.repeat(8192)}`;
+  const lostLead = `Read files. Extra context.\r\n\r\n${'detail. '.repeat(8192)}`;
   const large = `${safety} ${'detail. '.repeat(8192)}`;
   const cases = [
     ['whitespace', 'Keep.', 'Keep. '],
@@ -806,10 +811,16 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     ['blank schema', 'Lead.\n\nExtra.', '   '],
     ['non-string schema', 'Lead.\n\nExtra.', null],
     ['non-independent schema', 'Lead.\n\nInner.\n\nExtra.', 'Lead.\n\nInner.'],
+    ['schema trailing line break is not a paragraph', 'Lead.\n\n\nExtra.', 'Lead.\n'],
     ['leading paragraph under budget', safety, 'Lead.', true],
+    ['leading paragraph CRLF under budget', crlf, 'Lead.', true],
+    ['leading paragraph with a single line break', wrapped, 'Lead.\nUse this tool only after approval.', true],
+    ['complete repeated paragraph dedupes before threshold', `${repeatedLead}\n\nNever expose secrets.`, repeatedLead, true],
     ['duplicated under budget', `Lead. ${'detail. '.repeat(4096)}Never expose secrets.`, undefined, true],
     ['duplicated over budget', large, undefined, true, true],
     ['leading paragraph over budget', large, 'Lead.', true, true, safety],
+    ['only complete leading paragraph remains after compression', compactedLead, 'Read files.', true, true, 'Read files.'],
+    ['leading paragraph restored after compression', lostLead, 'Read files. Extra context.', false, true, 'Read files.'],
     ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, true, safety],
   ];
   for (const [label, description, schemaDescription, dropSchema = false, compact = false, expectedDescription = description] of cases) {

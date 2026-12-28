@@ -1600,6 +1600,7 @@ const fallbackCases = {
     message: 'Failed to read session other-session; retry, or load it with session/load' },
   'fallback-load-fail': { methods: ['session/resume', 'session/load'], code: -32601, loadFails: true },
   'fallback-load-fail-attachments': { methods: ['session/resume', 'session/load'], code: -32601, loadFails: true },
+  'resume-fail-attachments': { methods: ['session/resume'], noLoad: true, attachReply: '{}' },
   'fallback-unconfirmed': { methods: ['session/resume', 'session/load'], code: -32601, attachReply: '{}' },
   'fallback-unlisted': { methods: ['session/resume', 'session/load'], code: -32601, listOnResumeOnly: true },
   'fallback-unlisted-attachments': { methods: ['session/resume', 'session/load'], code: -32601, listOnResumeOnly: true },
@@ -1655,6 +1656,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     'fallback-mismatch': 'MCP resume does not fall back to session/load for a near-miss -32603 read error',
     'fallback-load-fail': 'MCP fallback load failure cold-rebuilds once with complete history',
     'fallback-load-fail-attachments': 'MCP fallback load failure with attachments fails closed and asks for re-attachment',
+    'resume-fail-attachments': 'MCP resume-only failure with attachments asks for re-attachment without cold rebuild',
     'fallback-unconfirmed': 'unconfirmed MCP fallback load cold-rebuilds once with complete history',
     'fallback-unlisted': 'MCP fallback load requires a fresh tools/list from its new bridge',
     'fallback-unlisted-attachments': 'MCP fallback load with attachments requires a fresh tools/list without cold rebuild',
@@ -1674,6 +1676,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
     const precheck = mode === 'load-config-precheck';
     const precheckOptions = precheck ? { model: 'fake-pro', reasoningEffort: 'max' } : {};
     const reattachRequired = ['load-image-mismatch', 'load-unconfirmed', 'load-config-precheck',
+      'resume-fail-attachments',
       'fallback-load-fail-attachments', 'fallback-unlisted-attachments'].includes(mode);
     const preRejected = precheck || ['no-effort-bad', 'schema-change', 'history-change'].includes(mode);
     const lateList = mode === 'delayed' || (withdrawnAt > 0 && !resumeReject);
@@ -1771,7 +1774,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
           throw new Error('Rejected resume discovery failed');
         send({ id, error: { code: -32000, message: 'Resume rejected' } });
         continue;` : ''}
-      ${fallbackCase ? `if (method === 'session/resume') {
+      ${fallbackCase?.code !== undefined ? `if (method === 'session/resume') {
         send({ id, error: { code: ${fallbackCase.code},
           message: ${JSON.stringify(fallbackCase.message ?? 'Method not found')} } });
         continue;
@@ -1804,9 +1807,11 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
       const tools = [structuredClone(host.tool), ...(withdrawnAt ? [structuredClone(host.extra)] : [])];
       const toolHistory = { tools: [{ ...structuredClone(host.tool), name: 'retired' }],
         updates: [{ messageId: 'change', additions: structuredClone(tools) }] };
-      const input = reattachRequired || ['unconfirmed', 'load-only', 'fallback-method'].includes(mode)
+      const input = reattachRequired || ['load-only', 'fallback-method'].includes(mode)
         ? [{ role: 'user', source: { kind: 'user' }, content: [
-          { type: 'image', attachment: { attachmentId: 'old' } },
+          ...(mode === 'fallback-load-fail-attachments'
+            ? [{ type: 'file', attachment: { attachmentId: 'empty', bytes: 0 } }]
+            : [{ type: 'image', attachment: { attachmentId: 'old' } }]),
           ...(mode === 'load-only' ? [{ type: 'file', attachment: { attachmentId: 'empty', bytes: 0 } }] : []),
           { type: 'text', text: 'alpha' }] }]
         : [user('alpha')];
@@ -1978,10 +1983,10 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
         assert.doesNotMatch(secondText, /stale-replayed-answer|stale-tool-call/);
       }
       if (mode === 'unconfirmed') {
-        assert.deepEqual(host.reads, ['old', 'new']);
+        assert.deepEqual(host.reads, ['new']);
         assert.deepEqual(prompts[1].prompt.filter(part => part.type === 'image'),
           [{ type: 'image', mimeType: 'image/png', data: 'AQ==' }]);
-        assert.match(secondText, /historical attachment; bytes not replayed/);
+        assert.doesNotMatch(secondText, /historical attachment; bytes not replayed/);
       }
       if (mode === 'load-only') {
         assert.ok(prompts[0].prompt.some(part => part.type === 'image'), 'the first turn sent an image');

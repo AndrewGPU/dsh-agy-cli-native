@@ -728,16 +728,14 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       if (resumeTools) {
         // Each attempt gets its own authorized bridge; only that bridge's
         // tools/list may confirm the reattachment.
-        let loadedAttachments = false;
         const attach = async run => {
           entry.bridgeTask = createBridge(ctx, toolContext).then(bridge => { entry.bridge = bridge; return bridge; });
           await waitFor(entry.bridgeTask, scoped);
           checkLive(scoped);
           bindBridge(entry, request, scoped);
           if (entry.bridge.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
-          const result = await waitFor(run(entry.bridge.server), scoped);
+          await waitFor(run(entry.bridge.server), scoped);
           checkLive(scoped);
-          loadedAttachments = result?.loadedAttachments === true;
         };
         try {
           try {
@@ -786,7 +784,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR' || error?.rpcCode === -32800 ||
               error?.code === 'AGY_TOOL_CONTEXT_UNAVAILABLE') throw error;
           if (toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
-          if (loadedAttachments || (error?.code === 'AGY_LOAD_REPLAY_MISMATCH' && error.binaryAttachments === true)) {
+          if (entry.session.hasBinaryAttachments?.() === true) {
             throw failure('AGY_LOAD_REATTACH_REQUIRED');
           }
           await close(entry);
