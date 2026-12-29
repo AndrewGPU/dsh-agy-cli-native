@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { spawnAgy } from './rpc.js';
-import { buildPrompt, prepareHistory, promptImageTarget, snapshot, snapshotPrepared, trailingToolUpdateIndex } from './messages.js';
+import { buildPrompt, prepareHistory, prepareInput, promptImageTarget, snapshotPrepared, trailingToolUpdateIndex } from './messages.js';
 import { openSession } from './models.js';
 import { captureToolContext, createBridge } from './mcp.js';
 
@@ -810,6 +810,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const { sessionId, capabilities } = entry.session;
       const toolNotice = entry.bridge ? { type: 'text', text:
         `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` } : undefined;
+      const inputSnapshot = key !== undefined ? preparedHistory ?? prepareInput(messages) : undefined;
       let prompt;
       try {
         prompt = await waitFor(buildPrompt(messages.slice(skip), {
@@ -901,6 +902,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       let index = -1;
       let blockType;
       let parts = [];
+      const endBlock = () => {
+        const text = parts.join('');
+        parts = [];
+        // Keep primitives, not the mutable event or its block, for the turn.
+        if (blockType === 'text') visible.push(text);
+        return { type: 'block-end', index, block: { type: blockType, text } };
+      };
       for (;;) {
         if (streamError) throw safeFailure(streamError, signal);
         ensureRunning(scoped);
@@ -913,20 +921,18 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           if (streamError) throw safeFailure(streamError, signal);
           ensureRunning(scoped);
           if (delta.type !== blockType) {
-            if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: parts.join('') } };
+            if (blockType) yield endBlock();
             ensureRunning(scoped);
             blockType = delta.type;
-            parts = [];
             yield { type: 'block-start', index: ++index, blockType };
             ensureRunning(scoped);
           }
           const text = delta.parts ? delta.parts.join('') : delta.text;
           parts.push(text);
-          if (blockType === 'text') visible.push(text);
           yield { type: `${blockType}-delta`, index, text };
         }
       }
-      if (blockType) yield { type: 'block-end', index, block: { type: blockType, text: parts.join('') } };
+      if (blockType) yield endBlock();
       ensureRunning(scoped);
       const usage = parseUsage(response?.usage);
       if (usage) yield { type: 'usage', usage };
@@ -935,8 +941,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       if (compaction && response?.stopReason === 'refusal') throw failure('AGY_COMPACTION_REFUSED');
       const reason = finishReason(response?.stopReason);
       // Preserve closed blocks and confirmed usage, but never commit an empty turn.
-      if (response?.stopReason === 'end_turn' && !visible.some(text => text.trim())) throw failure('AGY_EMPTY_RESPONSE');
-      if (response?.stopReason === 'end_turn' && isUpstreamErrorNotice(visible.join(''))) throw failure('AGY_UPSTREAM_ERROR');
+      const assistantText = response?.stopReason === 'end_turn'
+        ? (visible.length === 1 ? visible[0] : visible.join('')) : undefined;
+      if (assistantText !== undefined) {
+        if (!assistantText.trim()) throw failure('AGY_EMPTY_RESPONSE');
+        if (isUpstreamErrorNotice(assistantText)) throw failure('AGY_UPSTREAM_ERROR');
+      }
       // A lowered ceiling plus a tool that already ran must not finish as
       // max-tokens: the host would resend the turn and execute it again.
       if (lowered && entry.bridge?.executed === true && response?.stopReason === 'max_tokens') {
@@ -946,8 +956,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       // A settled tool turn may retain only its ACP session and verified digest.
       if (key !== undefined && response.stopReason === 'end_turn' && !entry.rpc.closed &&
           (!entry.bridge || (settled && typeof entry.session.resume === 'function'))) {
-        const assistantText = visible.join('');
-        entry.previous = preparedHistory ? snapshotPrepared(preparedHistory, assistantText) : snapshot(messages, assistantText);
+        entry.previous = snapshotPrepared(inputSnapshot, assistantText);
         reusable = Boolean(entry.previous);
         entry.resumableTools = Boolean(entry.bridge);
         if (reusable && !entry.hardToRebuild) {

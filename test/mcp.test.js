@@ -821,6 +821,7 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     ['leading paragraph over budget', large, 'Lead.', true, true, safety],
     ['only complete leading paragraph remains after compression', compactedLead, 'Read files.', true, true, 'Read files.'],
     ['leading paragraph restored after compression', lostLead, 'Read files. Extra context.', false, true, 'Read files.'],
+    ['single-line description becomes exact after compression', `Read files. ${'detail. '.repeat(8192)}`, 'Read files.', true, true, 'Read files.'],
     ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, true, safety],
   ];
   for (const [label, description, schemaDescription, dropSchema = false, compact = false, expectedDescription = description] of cases) {
@@ -997,6 +998,16 @@ test('MCP forwards exact PTC deferred contexts only on matched successful top-le
   const flakyResult = await call('run_code', [], { content: [...mainContent, { type: 'image', attachment: imageRef }] });
   assert.deepEqual(flakyResult.content, [text('outer ok'), text('[Image unavailable in the host tool result]'), resizeNotice, imageBlock]);
   assert.equal(reads.length, beforeFlaky + 1);
+  base = { async readImageRequest(input) {
+    input.coordinateSpace.width = 1200;
+    return { data: Uint8Array.of(1), mediaType: 'image/png', width: 960, height: 600 };
+  } };
+  for (const nested of [false, true]) {
+    const attachment = structuredClone(imageRef), image = { type: 'image', attachment };
+    const result = nested ? await call('run_code', [ptc([image])])
+      : await call('run_code', [], { content: [text('outer ok'), image] });
+    assert.deepEqual(result.content, [text('outer ok'), resizeNotice, imageBlock]);
+  }
 });
 
 test('MCP forwards only terminal update_goal successes and exact held-input reminders', deadline, async t => {

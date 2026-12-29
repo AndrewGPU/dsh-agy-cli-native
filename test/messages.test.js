@@ -67,6 +67,23 @@ test('adds a resize notice only for known differing pixels and remaining bytes',
     [text(fill(0)), shown, shown]);
 });
 
+test('does not cache an image whose reference changes during the read', async () => {
+  const ref = { ...image.attachment, coordinateSpace: { width: 1440, height: 900 } };
+  const other = structuredClone(ref);
+  let reads = 0;
+  const prompt = await buildPrompt([user({ ...image, attachment: ref }, { ...image, attachment: other })], {
+    capabilities: { image: true }, attachments: { async readImageRequest(current) {
+      if (++reads === 1) current.coordinateSpace.width = 1200;
+      return { data: Uint8Array.of(reads), mediaType: 'image/png', width: 960, height: 600 };
+    } },
+  });
+  assert.equal(reads, 2);
+  assert.deepEqual(prompt.filter(b => b.type === 'image').map(b => b.data), ['AQ==', 'Ag==']);
+  const notices = prompt.filter(b => b.type === 'text' && b.text.startsWith('<image_resize_notice>'));
+  assert.equal(notices.length, 2);
+  assert.ok(notices.every(b => b.text.includes('Coordinate space 1440x900')));
+});
+
 test('reuses bounded image variants only within one prompt and for the same full reference', async () => {
   const aRef = { ...image.attachment, name: 'a.png', coordinateSpace: { width: 1440, height: 900 } };
   const bRef = { ...aRef, name: 'b.png', coordinateSpace: { width: 1200, height: 800 } };
@@ -129,6 +146,33 @@ test('file cache cannot bypass the per-prompt attachment budget', async () => {
   assert.equal(reads, 1);
   assert.equal(prompt.filter(block => block.type === 'resource').length, 4);
   assert.match(prompt.at(-1).text, /file exceeds the prompt attachment budget/);
+});
+
+test('copies reused chunks and enforces initial and live file lengths', async () => {
+  const ref = { ...file.attachment };
+  const options = { capabilities: { embeddedContext: true }, attachments: {} };
+  options.attachments.readFileStream = async function* () {
+    const chunk = Uint8Array.of(0);
+    for (const n of [1, 2, 3]) { chunk[0] = n; yield chunk; }
+  };
+  const render = () => buildPrompt([user({ type: 'file', attachment: ref })], options);
+  assert.equal((await render())[0].resource.blob, 'AQID');
+  for (const [live, lengths, error] of [
+    [4, [4], /invalid file data/], [4, [3], /incomplete file data/],
+    [2, [2], /incomplete file data/], [2, [3], /invalid file data/],
+    [1, [2, 1], /invalid file data/],
+  ]) {
+    ref.bytes = 3;
+    options.attachments.readFileStream = async function* () {
+      ref.bytes = live;
+      for (const length of lengths) { yield new Uint8Array(length); ref.bytes = 3; }
+      ref.bytes = live;
+    };
+    await assert.rejects(render(), error);
+  }
+  ref.bytes = 0;
+  options.attachments.readFileStream = async function* () {};
+  assert.equal((await render())[0].resource.blob, '');
 });
 
 test('charges every occurrence and revalidates when the budget target shrinks', async () => {

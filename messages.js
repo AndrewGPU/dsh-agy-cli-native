@@ -78,19 +78,22 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
     budget.remaining -= image.data.byteLength;
     const data = Buffer.from(image.data).toString('base64');
     const projected = { type: 'image', mimeType: image.mediaType, data };
-    setImageResizeNotice(notices, projected, ref, image);
-    const variants = images.get(ref.attachmentId) ?? [];
-    if (variants.length >= MAX_IMAGE_VARIANTS_PER_ID) variants.shift();
-    variants.push({ ref: cachedRef, maxBytes, bytes: image.data.byteLength,
-      mimeType: image.mediaType, data, notice: notices?.get(projected) });
-    images.set(ref.attachmentId, variants);
+    setImageResizeNotice(notices, projected, cachedRef, image);
+    if (isDeepStrictEqual(cachedRef, ref)) {
+      const variants = images.get(ref.attachmentId) ?? [];
+      if (variants.length >= MAX_IMAGE_VARIANTS_PER_ID) variants.shift();
+      variants.push({ ref: cachedRef, maxBytes, bytes: image.data.byteLength,
+        mimeType: image.mediaType, data, notice: notices?.get(projected) });
+      images.set(ref.attachmentId, variants);
+    }
     return projected;
   }
 
   if (capabilities?.embeddedContext !== true) return note('ACP agent does not accept embedded resources');
   if (typeof attachments?.readFileStream !== 'function') return note('host file reader unavailable');
-  if (!Number.isSafeInteger(ref.bytes) || ref.bytes < 0) throw new TypeError('Invalid DSH file size.');
-  if (ref.bytes > maxBytes) return note('file exceeds the prompt attachment budget');
+  const expectedBytes = ref.bytes;
+  if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 0) throw new TypeError('Invalid DSH file size.');
+  if (expectedBytes > maxBytes) return note('file exceeds the prompt attachment budget');
   const cached = files.get(ref.attachmentId)?.find(entry => isDeepStrictEqual(entry.ref, ref));
   if (cached) {
     signal?.throwIfAborted();
@@ -106,23 +109,24 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
   } catch {
     // Uncloneable refs remain readable, but are not cached.
   }
-  const chunks = [];
+  const data = Buffer.alloc(expectedBytes);
   let size = 0;
   for await (const chunk of attachments.readFileStream(ref, signal)) {
     signal?.throwIfAborted();
-    if (!(chunk instanceof Uint8Array) || (size += chunk.byteLength) > ref.bytes) {
+    if (!(chunk instanceof Uint8Array) || chunk.byteLength > expectedBytes - size || size + chunk.byteLength > ref.bytes) {
       throw new TypeError('Host returned invalid file data.');
     }
-    if (chunk.byteLength) chunks.push(Buffer.from(chunk));
+    data.set(chunk, size);
+    size += chunk.byteLength;
   }
   signal?.throwIfAborted();
-  if (size !== ref.bytes) throw new TypeError('Host returned incomplete file data.');
-  budget.remaining -= size;
+  if (size !== expectedBytes || size !== ref.bytes) throw new TypeError('Host returned incomplete file data.');
   const resource = {
     uri: `dsh-attachment:${encodeURIComponent(ref.attachmentId)}`,
     mimeType: 'application/octet-stream',
-    blob: Buffer.concat(chunks, size).toString('base64'),
+    blob: data.toString('base64'),
   };
+  budget.remaining -= size;
   // A mutable or non-cloneable ref is still readable, but never gets cached.
   if (cachedRef && isDeepStrictEqual(cachedRef, ref)) {
     const variants = files.get(ref.attachmentId) ?? [];
@@ -503,10 +507,15 @@ function inputHash(messages, end, start = 0, hash = createHash('sha256'), leadin
 
 /** Save only counts and digests, using the full input and exact visible output. */
 export function snapshot(messages, assistantText) {
-  if (!Array.isArray(messages) || requestUserIndex(messages) < 0
-      || typeof assistantText !== 'string' || !assistantText.length) return;
+  if (typeof assistantText !== 'string' || !assistantText.length) return;
+  return snapshotPrepared(prepareInput(messages), assistantText);
+}
+
+/** Capture input before prompt building can invoke a host attachment reader. */
+export function prepareInput(messages) {
+  if (!Array.isArray(messages) || requestUserIndex(messages) < 0) return;
   const input = inputHash(messages, messages.length)?.digest('hex');
-  if (input) return Object.freeze({ count: messages.length, input, output: digest(assistantText) });
+  if (input) return Object.freeze({ count: messages.length, input, [preparedMarker]: true });
 }
 
 /** Complete the next snapshot from a validated input digest, without rescanning it. */

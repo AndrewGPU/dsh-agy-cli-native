@@ -239,26 +239,44 @@ test('remembers validated usage_update context capacity without emitting billing
 
 test('dense output keeps its first delta, order and block boundaries', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
+    if (memo.prompted) {
+      chunk('message', 'continued');
+      respond({ stopReason: 'end_turn' });
+      continue;
+    }
+    memo.prompted = true;
     chunk('message', 'first');
     for (let i = 0; i < 512; i++) chunk('message', String(i % 10));
     chunk('thought', 'reason');
     chunk('message', 'last');
     respond({ stopReason: 'end_turn' });
-  }`, async ({ stream }) => {
+  }`, async ({ stream, transcript }) => {
     const pending = stream();
     const first = await pending.next();
     assert.deepEqual(first.value, { type: 'block-start', index: 0, blockType: 'text' });
     // Let the local peer outpace a paused consumer; only its backlog is batched.
     await new Promise(resolve => setTimeout(resolve, 40));
-    const events = [first.value, ...await collect(pending)];
+    const events = [first.value];
+    for await (const event of pending) {
+      events.push(structuredClone(event));
+      if (event.type === 'block-end') event.block.text = 'consumer mutation';
+    }
     const deltas = events.filter(event => event.type === 'text-delta');
+    const answer = 'first' + Array.from({ length: 512 }, (_, i) => i % 10).join('') + 'last';
     assert.ok(deltas.length < 512, 'a dense backlog should reduce emitted deltas');
     assert.equal(deltas[0].text, 'first');
-    assert.equal(deltas.map(event => event.text).join(''), 'first' + Array.from({ length: 512 }, (_, i) => i % 10).join('') + 'last');
+    assert.equal(deltas.map(event => event.text).join(''), answer);
     assert.deepEqual(events.filter(event => event.type === 'block-start').map(event => event.blockType), ['text', 'reasoning', 'text']);
     assert.deepEqual(events.filter(event => event.type === 'reasoning-delta').map(event => event.text), ['reason']);
     assert.deepEqual(events.at(-1), { type: 'finish', reason: { kind: 'stop' } });
-  });
+    assert.deepEqual(events.filter(event => event.type === 'block-end').map(event => event.block), [
+      { type: 'text', text: answer.slice(0, -4) }, { type: 'reasoning', text: 'reason' }, { type: 'text', text: 'last' },
+    ]);
+    await collect(stream('ignored', { messages: [user('test'), message('assistant', answer), user('follow')] }));
+    const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
+    assert.equal(prompts[1].pid, prompts[0].pid);
+    assert.deepEqual(prompts[1].prompt, [{ type: 'text', text: 'follow' }]);
+  }, {}, { trace: true });
 });
 
 test('cold start snapshots nested text and attachment data in shallow-frozen messages', fakeCliTest, async () => {
@@ -484,6 +502,32 @@ for (const { name, failure, reused, tool = false, withdraw = false } of [
     }, host.ctx, { trace: true, maxProcesses: 1 });
   });
 }
+
+test('image reader mutation cannot change the committed history digest', fakeCliTest, async () => {
+  for (const width of [1440, 1200]) {
+    const reads = [];
+    const attachments = { readImageRequest(ref) {
+      reads.push(ref.attachmentId);
+      ref.coordinateSpace.width = 1200;
+      return { data: Uint8Array.of(1), mediaType: 'image/png', width: 100, height: 100 };
+    } };
+    const photo = width => ({ role: 'user', content: [
+      { type: 'image', attachment: { attachmentId: 'old', coordinateSpace: { width, height: 900 } } },
+      { type: 'text', text: 'alpha' },
+    ] });
+    await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: {
+      promptCapabilities: { image: true } } }); continue; }
+    if (method === 'session/prompt') { chunk('message', 'reply'); respond({ stopReason: 'end_turn' }); }`,
+    async ({ stream, transcript }) => {
+      await collect(stream('', { messages: [photo(1440)] }));
+      await collect(stream('', { messages: [photo(width), message('assistant', 'reply'), user('next')] }));
+      const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
+      assert.ok(prompts[0].prompt.some(part => part.type === 'image'));
+      assert.equal(prompts[1].pid === prompts[0].pid, width === 1440);
+      assert.deepEqual(reads, ['old']);
+    }, { get: name => name === 'attachments' ? attachments : undefined }, { trace: true });
+  }
+});
 
 test('tool-less continuation verifies the same captured owner for batch images without reusing tools', fakeCliTest, async () => {
   const host = resumeToolHost();

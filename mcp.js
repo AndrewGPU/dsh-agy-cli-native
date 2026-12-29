@@ -261,6 +261,8 @@ function compactLargeCatalog(tools, wireDelta) {
         !hasLeadingDescription(tool.description, schemaDescription)) {
       tool.inputSchema = { description: schemaDescription, ...tool.inputSchema };
     }
+    if (compact && own(tool.inputSchema, 'description') && typeof tool.inputSchema.description === 'string' &&
+        tool.inputSchema.description === tool.description) delete tool.inputSchema.description;
   }
 }
 
@@ -463,7 +465,7 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
                   if (image?.data instanceof Uint8Array && image.data.byteLength > 0 && image.data.byteLength <= maxImageBytes &&
                       typeof image.mediaType === 'string' && IMAGE_MIME.test(image.mediaType)) {
                     item = { type: 'image', data: Buffer.from(image.data).toString('base64'), mimeType: image.mediaType };
-                    setImageResizeNotice(resizeNotices, item, ref, image);
+                    setImageResizeNotice(resizeNotices, item, snapshot ?? ref, image);
                     if (snapshot !== undefined && isDeepStrictEqual(snapshot, ref)) imageCache.push({
                       ref: snapshot, maxImageBytes, data: item.data, mimeType: item.mimeType,
                       width: image.width, height: image.height,
@@ -472,10 +474,13 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
                 } catch { signal.throwIfAborted(); }
               }
             }
-          } else if (!ref && string(part.data) && part.data.length <= Math.floor(maxImageBytes / 3) * 4 &&
-              part.data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(part.data) &&
-              typeof part.mimeType === 'string' && IMAGE_MIME.test(part.mimeType)) {
-            item = { type: 'image', data: part.data, mimeType: part.mimeType };
+          } else if (!ref) {
+            const { data, mimeType } = part;
+            if (string(data) && data.length <= Math.floor(maxImageBytes / 3) * 4 &&
+                data.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(data) &&
+                typeof mimeType === 'string' && IMAGE_MIME.test(mimeType)) {
+              item = { type: 'image', data, mimeType };
+            }
           }
         }
         item ??= { type: 'text', text: '[Image unavailable in the host tool result]' };
@@ -494,7 +499,10 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
       }
       if (!item) continue;
       if (extra && item.type === 'text' && !item.text) continue;
-      const size = Buffer.byteLength(JSON.stringify(item)) + 1;
+      // Validated base64 is ASCII and requires no JSON escaping.
+      const size = item.type === 'image'
+        ? Buffer.byteLength(JSON.stringify({ ...item, data: '' })) + 1 + item.data.length
+        : Buffer.byteLength(JSON.stringify(item)) + 1;
       if (size > remaining) {
         if (!extra) return false;
         if (unavailableSize <= remaining) {
