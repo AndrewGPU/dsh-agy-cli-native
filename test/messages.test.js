@@ -102,14 +102,18 @@ test('reuses complete file refs only within one prompt and preserves resource bl
       yield new Uint8Array(ref.bytes).fill(ref.name === 'a.bin' ? 1 : 2);
     },
   } };
-  const prompt = await buildPrompt([user(a, structuredClone(a), b)], options);
+  const prompt = await buildPrompt([user(a, b, structuredClone(a))], options);
   assert.equal(reads, 2, 'same full file ref should read once; changed ref reads separately');
   assert.equal(prompt.filter(block => block.type === 'resource').length, 3);
-  assert.notEqual(prompt[0], prompt[1], 'each occurrence keeps an independent resource block');
-  assert.deepEqual(prompt[0], prompt[1]);
-  assert.notEqual(prompt[0].resource, prompt[1].resource);
+  assert.notEqual(prompt[0], prompt[2], 'each occurrence keeps an independent resource block');
+  assert.deepEqual(prompt[0], prompt[2]);
+  assert.notEqual(prompt[0].resource, prompt[2].resource);
+  assert.deepEqual(prompt.map(block => block.resource.blob), ['AQEB', 'AgIC', 'AQEB']);
   await buildPrompt([user(a)], options);
   assert.equal(reads, 3, 'file cache must not cross requests');
+  const c = { ...a, attachment: { ...aRef, metadata: { source: 'third' } } };
+  await buildPrompt([user(a, b, c, b, a)], options);
+  assert.equal(reads, 7, 'only two full references per ID are retained');
 });
 
 test('file cache cannot bypass the per-prompt attachment budget', async () => {

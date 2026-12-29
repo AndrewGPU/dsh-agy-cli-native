@@ -386,12 +386,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   }
 
   function parkedVictim() {
-    let idle;
+    let idle, difficult;
     for (const entry of parked.values()) {
       if (entry.rpc?.closed) return entry;
-      idle ??= entry;
+      if (entry.hardToRebuild) difficult ??= entry;
+      else idle ??= entry;
     }
-    return idle;
+    return idle ?? difficult;
   }
 
   function takeParked(key, backend) {
@@ -675,6 +676,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         const closed = entry.rpc.closed;
         // Cloning can normalize prototypes even when raw settings differed.
         const sameSettings = isDeepStrictEqual(entry.settings, settings);
+        // A dead transport cannot reattach. Do not cold-replay placeholders for
+        // a verified, unchanged tool session that actually received binary input.
+        if (closed && sameSettings && sameToolOwner && rawSettings.tools.length &&
+            preparedHistory?.length && entry.session.hasBinaryAttachments?.() === true) {
+          throw failure('AGY_LOAD_REATTACH_REQUIRED');
+        }
         if (!closed || (sameSettings && sameToolOwner)) {
           const effortOnly = !sameSettings && sameToolOwner &&
             isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
@@ -943,6 +950,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         entry.previous = preparedHistory ? snapshotPrepared(preparedHistory, assistantText) : snapshot(messages, assistantText);
         reusable = Boolean(entry.previous);
         entry.resumableTools = Boolean(entry.bridge);
+        if (reusable && !entry.hardToRebuild) {
+          entry.hardToRebuild = entry.bridge?.executed === true ||
+            prompt.some(block => block?.type === 'image' || block?.type === 'resource');
+        }
         if (entry.resumableTools) {
           entry.agentRef = new WeakRef(context.agent);
           entry.hostSessionRef = new WeakRef(hostSession);

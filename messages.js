@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 const ATTACHMENT_LIMIT = 2_000_000;
 const PROMPT_ATTACHMENT_LIMIT = 8_000_000;
 const MAX_IMAGE_VARIANTS_PER_ID = 2;
+const MAX_FILE_VARIANTS_PER_ID = 2;
 const text = value => ({ type: 'text', text: value });
 
 function attachmentNote(kind, ref, reason) {
@@ -90,8 +91,8 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
   if (typeof attachments?.readFileStream !== 'function') return note('host file reader unavailable');
   if (!Number.isSafeInteger(ref.bytes) || ref.bytes < 0) throw new TypeError('Invalid DSH file size.');
   if (ref.bytes > maxBytes) return note('file exceeds the prompt attachment budget');
-  const cached = files.get(ref.attachmentId);
-  if (cached && isDeepStrictEqual(cached.ref, ref)) {
+  const cached = files.get(ref.attachmentId)?.find(entry => isDeepStrictEqual(entry.ref, ref));
+  if (cached) {
     signal?.throwIfAborted();
     budget.remaining -= cached.ref.bytes;
     return {
@@ -123,7 +124,12 @@ async function attachmentBlock(block, current, { attachments, capabilities, sign
     blob: Buffer.concat(chunks, size).toString('base64'),
   };
   // A mutable or non-cloneable ref is still readable, but never gets cached.
-  if (cachedRef && isDeepStrictEqual(cachedRef, ref)) files.set(ref.attachmentId, { ref: cachedRef, resource });
+  if (cachedRef && isDeepStrictEqual(cachedRef, ref)) {
+    const variants = files.get(ref.attachmentId) ?? [];
+    if (variants.length >= MAX_FILE_VARIANTS_PER_ID) variants.shift();
+    variants.push({ ref: cachedRef, resource });
+    files.set(ref.attachmentId, variants);
+  }
   return {
     type: 'resource',
     resource,

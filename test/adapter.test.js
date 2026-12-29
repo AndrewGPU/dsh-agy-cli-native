@@ -1194,6 +1194,93 @@ test('limits active processes to eight by default and at most, or to a lower con
   }
 });
 
+test('parked CLI eviction preserves binary history across text turns', fakeCliTest, async () => {
+  const host = resumeToolHost();
+  await withPeer(`if (method === 'initialize') {
+    respond({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } }); continue;
+  }
+  if (method === 'session/prompt') { chunk('message', String(process.pid)); respond({ stopReason: 'end_turn' }); }`,
+  async ({ stream, transcript, settings }) => {
+    const say = async (sessionId, messages) => (await collect(stream('', { sessionId, messages })))
+      .find(event => event.type === 'text-delta').text;
+    const image = { role: 'user', source: { kind: 'user' }, content: [
+      { type: 'image', attachment: { attachmentId: 'old' } }] };
+    const a = await say('A', [image]);
+    const aHistory = [image, message('assistant', a), user('next')];
+    assert.equal(await say('A', aHistory), a);
+    await say('B', [user('B')]);
+    // A is older than B but contains binary history, even after a text turn.
+    await say('C', [user('C')]);
+    settings.maxProcesses = 1;
+    assert.equal(await say('A', [...aHistory, message('assistant', a), user('again')]), a);
+    const rows = await transcript();
+    const prompts = rows.filter(row => row.method === 'session/prompt');
+    assert.equal(prompts.at(-1).pid, Number(a));
+    assert.equal(prompts[1].prompt.some(part => part.type === 'image'), false);
+    assert.deepEqual(prompts.at(-1).prompt, [{ type: 'text', text: 'again' }]);
+    assert.deepEqual(host.reads, ['old']);
+  }, host.ctx, { trace: true, maxProcesses: 2 });
+});
+
+test('parked CLI eviction retains executed tool history without binary input', fakeCliTest, async t => {
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
+  const host = resumeToolHost();
+  let executions = 0;
+  host.services.agents.withInitiator = (owner, run) => run();
+  host.services.tools.execute = async ({ calls }) => {
+    executions++;
+    return { results: [{ callId: calls[0].id, result: { isError: false,
+      content: [{ type: 'text', text: 'result' }] } }] };
+  };
+  await withPeer(`if (method === 'initialize') {
+    respond({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} },
+      mcpCapabilities: { http: true } } }); continue;
+  }
+  if (method === 'session/new' && params.mcpServers.length) {
+    [memo.server] = params.mcpServers;
+    memo.post = async (method, params) => {
+      const server = memo.server;
+      const reply = await fetch(server.url, { method: 'POST', headers: { 'content-type': 'application/json',
+        ...Object.fromEntries(server.headers.map(h => [h.name, h.value])) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+      return (await reply.json()).result;
+    };
+    await memo.post('tools/list', {});
+  }
+  if (method === 'session/prompt') {
+    if (memo.post) {
+      memo.promptId = id;
+      const args = { n: 1, toolSummary: 'Fixture tool' };
+      memo.call = { toolCallId: 'fixture-call', name: 'mcp_' + memo.server.name + '_eligible',
+        args, rawInput: args, status: 'pending' };
+      update('tool_call', memo.call);
+      send({ id: 'permission', method: 'session/request_permission', params: { sessionId, toolCall: memo.call,
+        options: [{ optionId: 'once', kind: 'allow_once' }] } });
+      continue;
+    }
+    chunk('message', String(process.pid)); respond({ stopReason: 'end_turn' });
+  }
+  if (id === 'permission') {
+    await memo.post('tools/call', { name: 'eligible', arguments: { n: 1 } });
+    update('tool_call_update', { toolCallId: memo.call.toolCallId, status: 'completed' });
+    chunk('message', String(process.pid)); send({ id: memo.promptId, result: { stopReason: 'end_turn' } });
+  }`, async ({ stream }) => {
+    const signal = new AbortController().signal;
+    await host.bind(signal);
+    const first = await collect(stream('A', { signal, tools: [host.tool] }));
+    const toolPid = Number(first.find(event => event.type === 'text-delta').text);
+    const toolChild = spawn.mock.calls.find(call => call.this.pid === toolPid).this;
+    assert.equal(executions, 1);
+    await collect(stream('B', { sessionId: 'B' }));
+    const victim = spawn.mock.calls.at(-1).this;
+    const closed = once(victim, 'close');
+    await collect(stream('C', { sessionId: 'C' }));
+    await closed;
+    assert.equal(toolChild.exitCode, null);
+    assert.equal(toolChild.killed, false);
+  }, host.ctx, { maxProcesses: 2 });
+});
+
 test('parked CLI eviction prefers closed sessions for full pools and pool shrink', fakeCliTest, async t => {
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
   await withPeer(`if (method === 'session/prompt') {
@@ -1559,6 +1646,40 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
       }
     }, ctx, { trace: 'spawn', maxProcesses });
   }
+});
+
+test('closed verified tool session with binary history requires reattachment', fakeCliTest, async t => {
+  const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
+  const host = resumeToolHost();
+  await withPeer(`if (method === 'initialize') {
+    respond({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true },
+      sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } });
+    continue;
+  }
+  if (method === 'session/prompt') {
+    chunk('message', 'reply'); respond({ stopReason: 'end_turn' });
+  }`, async ({ stream, transcript }) => {
+    const signal = new AbortController().signal;
+    await host.bind(signal);
+    const input = { role: 'user', source: { kind: 'user' }, content: [
+      { type: 'image', attachment: { attachmentId: 'old' } }, { type: 'text', text: 'alpha' }] };
+    const opts = { signal, tools: [host.tool], messages: [input] };
+    await collect(stream('alpha', opts));
+    const child = spawn.mock.calls.find(call => call.this.pid)?.this;
+    const closed = once(child, 'close');
+    child.stdin.end();
+    await closed;
+    const nextSignal = new AbortController().signal;
+    await host.bind(nextSignal);
+    await assert.rejects(collect(stream('beta', { ...opts, signal: nextSignal,
+      messages: [input, message('assistant', 'reply'), { role: 'user', source: { kind: 'user' },
+        content: [{ type: 'image', attachment: { attachmentId: 'current' } }] }] })),
+    { code: 'AGY_LOAD_REATTACH_REQUIRED' });
+    assert.deepEqual(host.reads, ['old']);
+    const rows = await transcript();
+    assert.equal(rows.filter(row => row.method === 'session/prompt').length, 1);
+    assert.equal(rows.filter(row => row.method === 'session/new').length, 1);
+  }, host.ctx, { trace: true, maxProcesses: 1 });
 });
 
 function resumeToolHost(extra) {
