@@ -10,6 +10,7 @@ import { captureToolContext, createBridge } from './mcp.js';
 export const PROVIDER = 'agy-cli-native';
 const CATALOG_TTL_MS = 300_000;
 const CATALOG_FAILURE_TTL_MS = 3_000;
+const CATALOG_FAILURE_MAX_TTL_MS = 12_000;
 const CATALOG_FAILURE_CODES = new Set([
   'NOT_FOUND', 'SPAWN_FAILED', 'TRANSPORT', 'TIMEOUT', 'PROTOCOL', 'AGY_PROTOCOL_MISMATCH',
 ]);
@@ -489,14 +490,16 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     return catalog;
   }
 
-  async function readCatalog({ backend, catalogTtlMs }, signal, refresh = false) {
+  async function readCatalog({ backend, catalogTtlMs }, signal, mode) {
     const cachedTtlMs = cache?.catalog?.incomplete === true ? Math.min(30_000, catalogTtlMs) : catalogTtlMs;
-    if (!refresh && cache && performance.now() - cache.loadedAt < cachedTtlMs) return cache.catalog;
+    if (mode !== 'refresh' && cache && performance.now() - cache.loadedAt < cachedTtlMs) return cache.catalog;
     if (!loading) {
-      if (!refresh && catalogTtlMs > 0 && catalogFailure &&
-          performance.now() - catalogFailure.at < Math.min(CATALOG_FAILURE_TTL_MS, catalogTtlMs)) {
-        throw failure(catalogFailure.code);
+      if (mode !== 'refresh' && catalogTtlMs > 0 && catalogFailure) {
+        const now = performance.now();
+        const ttlMs = mode === 'list' ? catalogFailure.ttlMs : CATALOG_FAILURE_TTL_MS;
+        if (now - catalogFailure.at < Math.min(ttlMs, catalogTtlMs)) throw failure(catalogFailure.code);
       }
+      const previousFailure = catalogFailure;
       catalogFailure = undefined;
       const record = { controller: new AbortController(), waiters: 0 };
       loading = record;
@@ -512,7 +515,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       }).catch(error => {
         if (loading === record && catalogTtlMs > 0 && currentConfig.catalogTtlMs > 0 &&
             CATALOG_FAILURE_CODES.has(error?.code)) {
-          catalogFailure = { code: error.code, at: performance.now() };
+          const at = performance.now();
+          const ttlMs = mode === 'list' && previousFailure?.code === error.code
+            ? Math.min(previousFailure.ttlMs * 2, CATALOG_FAILURE_MAX_TTL_MS)
+            : CATALOG_FAILURE_TTL_MS;
+          catalogFailure = { code: error.code, at, ttlMs };
         }
         throw error;
       }).finally(() => {
@@ -677,9 +684,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         // Cloning can normalize prototypes even when raw settings differed.
         const sameSettings = isDeepStrictEqual(entry.settings, settings);
         // A dead transport cannot reattach. Do not cold-replay placeholders for
-        // a verified, unchanged tool session that actually received binary input.
-        if (closed && sameSettings && sameToolOwner && rawSettings.tools.length &&
-            preparedHistory?.length && entry.session.hasBinaryAttachments?.() === true) {
+        // a verified, unchanged session that actually received binary input.
+        // Tool sessions get the ACP marker; tool-less sessions use hardToRebuild,
+        // whose only cause is binary prompt content when no bridge exists.
+        const binaryHistory = entry.resumableTools
+          ? entry.session.hasBinaryAttachments?.() === true
+          : entry.hardToRebuild === true;
+        if (closed && sameSettings && sameToolOwner && preparedHistory?.length && binaryHistory) {
           throw failure('AGY_LOAD_REATTACH_REQUIRED');
         }
         if (!closed || (sameSettings && sameToolOwner)) {
@@ -1019,7 +1030,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     async refreshCatalogStatus(signal) {
       try {
         const config = configSnapshot(signal);
-        const catalog = await readCatalog(config, signal, true);
+        const catalog = await readCatalog(config, signal, 'refresh');
         checkBackend(config.backend, signal);
         const copy = structuredClone(catalog);
         copy.models = copy.models.map(model => withContextWindow(config.backend, model));
@@ -1030,7 +1041,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       try {
         if (provider !== PROVIDER) throw failure('AGY_INVALID_REQUEST');
         const config = configSnapshot();
-        const { models } = await readCatalog(config);
+        const { models } = await readCatalog(config, undefined, 'list');
         checkBackend(config.backend);
         return structuredClone(models).map(model => withContextWindow(config.backend, model));
       } catch (error) { throw safeFailure(error); }

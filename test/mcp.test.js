@@ -795,7 +795,7 @@ test('large tool lists compact descriptions only in projection', deadline, async
   assert.deepEqual(await f.call('allowed'), { content: [{ type: 'text', text: 'ok' }] });
 });
 
-test('catalog dedupe is exact, preserves safety text, and removes only a complete leading paragraph', deadline, async t => {
+test('catalog dedupe is exact, preserves safety text, and removes only a complete edge paragraph', deadline, async t => {
   const f = await fixture(t);
   const safety = 'Lead.\n\nUse this tool only after approval.\n\nNever expose secrets.';
   const crlf = safety.replace(/\n\n/g, '\r\n\r\n');
@@ -815,12 +815,17 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     ['leading paragraph under budget', safety, 'Lead.', true],
     ['leading paragraph CRLF under budget', crlf, 'Lead.', true],
     ['leading paragraph with a single line break', wrapped, 'Lead.\nUse this tool only after approval.', true],
+    ['trailing paragraph under budget', 'Intro.\n\nTail.', 'Tail.', true],
+    ['trailing paragraph CRLF under budget', 'Intro.\r\n\r\nTail.', 'Tail.', true],
+    ['trailing near match', 'Intro.\n\nTail. extra', 'Tail.', false],
+    ['trailing paragraph with an internal blank', 'Intro.\n\nTail.\n\nExtra.', 'Tail.\n\nExtra.', false],
     ['complete repeated paragraph dedupes before threshold', `${repeatedLead}\n\nNever expose secrets.`, repeatedLead, true],
     ['duplicated under budget', `Lead. ${'detail. '.repeat(4096)}Never expose secrets.`, undefined, true],
     ['duplicated over budget', large, undefined, true, true],
     ['leading paragraph over budget', large, 'Lead.', true, true, safety],
     ['only complete leading paragraph remains after compression', compactedLead, 'Read files.', true, true, 'Read files.'],
     ['leading paragraph restored after compression', lostLead, 'Read files. Extra context.', false, true, 'Read files.'],
+    ['trailing paragraph restored after compression', `${'detail. '.repeat(8192)}\n\nTail context.`, 'Tail context.', false, true, 'detail.'],
     ['single-line description becomes exact after compression', `Read files. ${'detail. '.repeat(8192)}`, 'Read files.', true, true, 'Read files.'],
     ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, true, safety],
   ];
@@ -842,6 +847,33 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     assert.equal(f.allowed.description, description, label);
     assert.deepEqual(f.allowed.parameters, original, label);
   }
+});
+
+test('catalog removes only an unaliased same-name top-level schema title', deadline, async t => {
+  const f = await fixture(t);
+  const same = { name: 'title_same', description: 'Same title.', parameters: {
+    type: 'object', title: 'title_same', required: ['title'], properties: { title: { type: 'string' } },
+  } };
+  const different = { name: 'title_different', description: 'Different title.', parameters: {
+    type: 'object', title: 'not_title_different', required: ['value'], properties: { value: { type: 'string' } },
+  } };
+  const aliased = { name: 'title.with.dot', description: 'Aliased title.', parameters: {
+    type: 'object', title: 'title.with.dot', required: ['value'], properties: { value: { type: 'string' } },
+  } };
+  f.visible.set(same.name, same); f.visible.set(different.name, different); f.visible.set(aliased.name, aliased);
+  f.toolStep.declarations.push(same, different, aliased);
+  f.options.tools = [same, different, aliased];
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const listed = (await f.request('tools/list')).tools;
+  const projectedSame = listed.find(tool => tool.name === same.name);
+  const projectedDifferent = listed.find(tool => tool.name === different.name);
+  const projectedAliased = listed.find(tool => tool.inputSchema.title === aliased.name);
+  assert.deepEqual(projectedSame.inputSchema, { type: 'object', required: ['title'], properties: { title: { type: 'string' } } });
+  assert.deepEqual(projectedDifferent.inputSchema, different.parameters);
+  assert.deepEqual(projectedAliased.inputSchema, aliased.parameters);
+  assert.equal(same.parameters.title, same.name);
+  assert.equal(aliased.parameters.title, aliased.name);
 });
 
 test('catalog guard counts ACP wire-name delta at the 60 KiB boundary', deadline, async t => {

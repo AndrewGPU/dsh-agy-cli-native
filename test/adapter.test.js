@@ -349,7 +349,7 @@ test('verified incremental batch keeps new real user images current but never re
     await closed;
     await collect(stream('', { sessionId: 'cold', messages }));
     await collect(stream('', { sessionId: 'cold', messages: [...messages, reply, text('next')] }));
-    await collect(stream('', { messages: [...messages, reply, photo('next'), text('last')] }));
+    await collect(stream('', { model: 'fake-pro', messages: [...messages, reply, photo('next'), text('last')] }));
     const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
     assert.deepEqual(prompts.map(row => row.prompt.filter(block => block.type === 'image').length), [1, 1, 0, 0, 1]);
     assert.deepEqual(reads, ['old', 'new', 'next'], 'only the verified unsent batch carries current images');
@@ -1182,6 +1182,29 @@ test('catalog probe failures coalesce automatic calls while manual refresh and c
   }, {}, { trace: 'spawn' });
 });
 
+test('repeated automatic list probes back off without delaying model selection', fakeCliTest, async t => {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  await withPeer(catalogSpawnHandler([1, 2, 3, 4, 5, 6]), async ({ adapter, transcript }) => {
+    const failed = { code: 'TRANSPORT', message: 'Antigravity CLI connection was lost.' };
+    const spawns = () => catalogSpawns(transcript);
+
+    for (const [index, expectedSpawns] of [1, 2, 2, 3, 3, 3, 3, 4].entries()) {
+      now = index * 3_000;
+      await assert.rejects(adapter.listModels(), failed);
+      assert.equal(await spawns(), expectedSpawns, `at ${now}ms`);
+    }
+    // Active model selection keeps its own three-second window despite the
+    // list probe's twelve-second backoff.
+    now = 24_000;
+    await assert.rejects(adapter.resolveModel(provider, 'fake-pro'), failed);
+    assert.equal(await spawns(), 5);
+    now = 27_000;
+    await assert.rejects(adapter.prepareCall(provider, 'fake-fast'), failed);
+    assert.equal(await spawns(), 6);
+  }, {}, { trace: 'spawn' });
+});
+
 test('zero catalog TTL clears and disables failed-probe coalescing', fakeCliTest, async () => {
   await withPeer(catalogSpawnHandler([1]), async ({ adapter, transcript }) => {
     const failed = { code: 'TRANSPORT', message: 'Antigravity CLI connection was lost.' };
@@ -1692,38 +1715,48 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
   }
 });
 
-test('closed verified tool session with binary history requires reattachment', fakeCliTest, async t => {
+test('closed verified binary sessions require reattachment, but plain text cold-rebuilds', fakeCliTest, async t => {
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
-  const host = resumeToolHost();
-  await withPeer(`if (method === 'initialize') {
-    respond({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true },
-      sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } });
-    continue;
+  for (const { tools, binary, expectError } of [
+    { tools: true, binary: true, expectError: true },
+    { tools: false, binary: true, expectError: true },
+    { tools: false, binary: false, expectError: false },
+  ]) {
+    const host = resumeToolHost();
+    await withPeer(`if (method === 'initialize') {
+      respond({ protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true },
+        sessionCapabilities: { resume: {} }, mcpCapabilities: { http: true } } });
+      continue;
+    }
+    if (method === 'session/prompt') {
+      chunk('message', 'reply'); respond({ stopReason: 'end_turn' });
+    }`, async ({ stream, transcript }) => {
+      const signal = new AbortController().signal;
+      if (tools) await host.bind(signal);
+      const input = { role: 'user', source: { kind: 'user' }, content: [
+        ...(binary ? [{ type: 'image', attachment: { attachmentId: 'old' } }] : []),
+        { type: 'text', text: 'alpha' }] };
+      const opts = { signal, sessionId: 'test-session', tools: tools ? [host.tool] : [], messages: [input] };
+      await collect(stream('alpha', opts));
+      const child = spawn.mock.calls.at(-1).this;
+      const closed = once(child, 'close');
+      child.stdin.end();
+      await closed;
+      const nextSignal = new AbortController().signal;
+      if (tools) await host.bind(nextSignal);
+      const current = binary
+        ? { type: 'image', attachment: { attachmentId: 'current' } }
+        : { type: 'text', text: 'beta' };
+      const next = collect(stream('beta', { ...opts, signal: nextSignal,
+        messages: [input, message('assistant', 'reply'), { role: 'user', source: { kind: 'user' }, content: [current] }] }));
+      if (expectError) await assert.rejects(next, { code: 'AGY_LOAD_REATTACH_REQUIRED' });
+      else await next;
+      if (binary) assert.deepEqual(host.reads, ['old']);
+      const rows = await transcript();
+      assert.equal(rows.filter(row => row.method === 'session/prompt').length, expectError ? 1 : 2);
+      assert.equal(rows.filter(row => row.method === 'session/new').length, expectError ? 1 : 2);
+    }, host.ctx, { trace: true, maxProcesses: 1 });
   }
-  if (method === 'session/prompt') {
-    chunk('message', 'reply'); respond({ stopReason: 'end_turn' });
-  }`, async ({ stream, transcript }) => {
-    const signal = new AbortController().signal;
-    await host.bind(signal);
-    const input = { role: 'user', source: { kind: 'user' }, content: [
-      { type: 'image', attachment: { attachmentId: 'old' } }, { type: 'text', text: 'alpha' }] };
-    const opts = { signal, tools: [host.tool], messages: [input] };
-    await collect(stream('alpha', opts));
-    const child = spawn.mock.calls.find(call => call.this.pid)?.this;
-    const closed = once(child, 'close');
-    child.stdin.end();
-    await closed;
-    const nextSignal = new AbortController().signal;
-    await host.bind(nextSignal);
-    await assert.rejects(collect(stream('beta', { ...opts, signal: nextSignal,
-      messages: [input, message('assistant', 'reply'), { role: 'user', source: { kind: 'user' },
-        content: [{ type: 'image', attachment: { attachmentId: 'current' } }] }] })),
-    { code: 'AGY_LOAD_REATTACH_REQUIRED' });
-    assert.deepEqual(host.reads, ['old']);
-    const rows = await transcript();
-    assert.equal(rows.filter(row => row.method === 'session/prompt').length, 1);
-    assert.equal(rows.filter(row => row.method === 'session/new').length, 1);
-  }, host.ctx, { trace: true, maxProcesses: 1 });
 });
 
 function resumeToolHost(extra) {

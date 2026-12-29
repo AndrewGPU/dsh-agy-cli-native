@@ -226,9 +226,15 @@ function compactSchema(schema, depth = 0) {
 
 // Large MCP catalogs exceed agy's eager tool budget, which drops the largest
 // tools first. The byte threshold is heuristic, not an exact token count.
-function hasLeadingDescription(text, description) {
+function hasEdgeDescription(text, description, trailing = false) {
   if (typeof text !== 'string' || typeof description !== 'string' || !/\S/.test(description) ||
       /\r?\n[ \t]*\r?\n/.test(description)) return false;
+  if (trailing) {
+    if (!text.endsWith(description)) return false;
+    const prefix = text.slice(0, -description.length);
+    const blank = /\r?\n[ \t]*\r?\n$/.exec(prefix);
+    return !!blank && /\S/.test(prefix.slice(0, blank.index));
+  }
   const blank = /\r?\n[ \t]*\r?\n/.exec(text);
   return !!blank && blank.index === description.length && text.startsWith(description) &&
     /\S/.test(text.slice(blank.index + blank[0].length));
@@ -236,15 +242,17 @@ function hasLeadingDescription(text, description) {
 
 function compactLargeCatalog(tools, wireDelta) {
   const deduped = new Set();
-  const leading = new Map();
+  const edgeDescriptions = new Map();
   for (const tool of tools.values()) {
     const schema = tool.inputSchema;
     if (own(schema, 'description') && typeof schema.description === 'string' &&
         schema.description === tool.description) {
       delete schema.description;
       deduped.add(tool);
-    } else if (own(schema, 'description') && hasLeadingDescription(tool.description, schema.description)) {
-      leading.set(tool, schema.description);
+    } else if (own(schema, 'description') &&
+        (hasEdgeDescription(tool.description, schema.description) ||
+         hasEdgeDescription(tool.description, schema.description, true))) {
+      edgeDescriptions.set(tool, schema.description);
       delete schema.description;
     }
   }
@@ -256,9 +264,10 @@ function compactLargeCatalog(tools, wireDelta) {
       if (!KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
       tool.inputSchema = compactSchema(tool.inputSchema);
     }
-    const schemaDescription = leading.get(tool);
+    const schemaDescription = edgeDescriptions.get(tool);
     if (compact && schemaDescription !== undefined && tool.description !== schemaDescription &&
-        !hasLeadingDescription(tool.description, schemaDescription)) {
+        !hasEdgeDescription(tool.description, schemaDescription) &&
+        !hasEdgeDescription(tool.description, schemaDescription, true)) {
       tool.inputSchema = { description: schemaDescription, ...tool.inputSchema };
     }
     if (compact && own(tool.inputSchema, 'description') && typeof tool.inputSchema.description === 'string' &&
@@ -677,6 +686,9 @@ export async function createBridge(ctx, toolContext) {
           const suffix = `_${++serial}`;
           name = base.slice(0, nameLimit - suffix.length) + suffix;
         } while (context.declarations.has(name));
+      } else {
+        const schema = tool.inputSchema;
+        if (own(schema, 'title') && schema.title === tool.name) delete schema.title;
       }
       const wireName = wirePrefix + name;
       wireTools.set(wireName, tool);
