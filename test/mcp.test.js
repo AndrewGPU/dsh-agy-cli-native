@@ -133,20 +133,21 @@ test('MCP intersects the model face with ToolStep and the live scoped registry',
 test('MCP batches scoped projections but rechecks each list and call', deadline, async t => {
   const f = await fixture(t);
   const admitted = new Map([[f.allowed.name, f.allowed], ['duplicate', f.visible.get('duplicate')]]);
-  const counts = { definitions: 0, view: 0, get: 0 };
+  const counts = { definitions: 0, getAll: 0, view: 0, get: 0 };
   const get = f.tools.get;
   f.tools.get = (name, agent) => { counts.get++; return get(name, agent); };
   f.tools.definitions = agent => { counts.definitions++; assert.equal(agent, f.agent); return [...f.visible.values()]; };
+  f.tools.getAll = () => { counts.getAll++; throw new Error('definitions must take precedence'); };
   const toolSet = { view(agent) { counts.view++; return agent === f.agent ? new Map(admitted) : new Map(); } };
   await f.assemble({ toolSet });
-  counts.definitions = counts.view = counts.get = 0;
+  counts.definitions = counts.getAll = counts.view = counts.get = 0;
   assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
-  assert.deepEqual(counts, { definitions: 1, view: 1, get: 0 });
+  assert.deepEqual(counts, { definitions: 1, getAll: 0, view: 1, get: 0 });
   assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
-  assert.deepEqual(counts, { definitions: 2, view: 2, get: 0 });
+  assert.deepEqual(counts, { definitions: 2, getAll: 0, view: 2, get: 0 });
   admitted.delete('duplicate');
   assert.deepEqual(await f.list(), ['allowed']);
-  assert.deepEqual(counts, { definitions: 3, view: 3, get: 0 });
+  assert.deepEqual(counts, { definitions: 3, getAll: 0, view: 3, get: 0 });
   admitted.set('duplicate', f.visible.get('duplicate'));
   assert.deepEqual(await f.list(), ['allowed'], 'withdrawn tool cannot return to this lease');
   const before = { ...counts };
@@ -156,6 +157,35 @@ test('MCP batches scoped projections but rechecks each list and call', deadline,
   assert.ok(counts.get > before.get);
   f.tools.definitions = () => { throw new Error('broken projection'); };
   assert.equal(f.bridge.bind(f.options, 'acp-a'), false, 'failed projection grants nothing');
+  delete f.tools.definitions;
+  f.tools.getAll = function (agent) {
+    counts.getAll++;
+    assert.equal(this, f.tools, 'getAll must retain the ToolsService receiver');
+    assert.equal(agent, f.agent);
+    return [...f.visible.values()];
+  };
+  counts.definitions = counts.getAll = counts.view = counts.get = 0;
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  assert.deepEqual(counts, { definitions: 0, getAll: 1, view: 1, get: 0 });
+  assert.deepEqual(await f.list(), ['allowed', 'duplicate']);
+  assert.deepEqual(counts, { definitions: 0, getAll: 2, view: 2, get: 0 });
+
+  counts.getAll = counts.view = counts.get = 0;
+  assert.equal(f.bridge.bind({ ...f.options, tools: [f.allowed] }, 'acp-a'), true);
+  assert.equal(counts.getAll, 0, 'single-tool binds retain get fallback');
+  assert.ok(counts.get > 0);
+
+  f.tools.getAll = () => [f.allowed, f.allowed];
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), false, 'duplicate getAll results grant nothing');
+  f.tools.getAll = () => { throw new Error('broken projection'); };
+  counts.get = 0;
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true, 'thrown getAll falls back to live get checks');
+  assert.ok(counts.get > 0, 'thrown getAll used per-tool get fallback');
+  assert.deepEqual(await f.list(), ['allowed', 'duplicate'], 'fallback keeps original objects');
+  f.visible.delete('allowed');
+  assert.deepEqual(await f.list(), ['duplicate'], 'fallback does not restore revoked tools');
+  f.visible.set('allowed', f.allowed);
+  assert.deepEqual(await f.list(), ['duplicate'], 'restoring a revoked tool does not restore the lease');
 });
 
 test('MCP fails closed across request identities, sessions, and untrusted wire claims', deadline, async t => {
@@ -772,8 +802,22 @@ test('large tool lists compact descriptions only in projection', deadline, async
     description: `${inspectLead} ${verbose}. ${warns.join(' ')}`,
     parameters: { type: 'object', properties: { p: { type: 'string', description: 'd'.repeat(3000), enum: hugeEnum } } },
   };
-  f.visible.set(inspectTool.name, inspectTool); f.toolStep.declarations.push(inspectTool);
-  f.options.tools = [f.allowed, inspectTool];
+  const ptcSchema = { type: 'object', required: ['code', 'description'], properties: {
+    code: { type: 'string', description: 'Program source.' },
+    description: { type: 'string', description: 'Short active-voice summary.' },
+    timeoutMs: { type: 'number', description: 'Elapsed-time budget in milliseconds.' },
+  } };
+  const ptcTools = ['run_code', 'cua_run_code'].map((name, index) => {
+    const description = name === 'run_code'
+      ? 'Execute code with available tools. Call await tools.name(args) as declared.'
+      : 'Execute desktop code with cua. The global cua object is ready to use.';
+    return { name, description,
+      parameters: index === 0 ? { ...structuredClone(ptcSchema), description } : structuredClone(ptcSchema) };
+  });
+  f.visible.set(inspectTool.name, inspectTool);
+  for (const tool of ptcTools) f.visible.set(tool.name, tool);
+  f.toolStep.declarations.push(inspectTool, ...ptcTools);
+  f.options.tools = [f.allowed, inspectTool, ...ptcTools];
   await f.assemble();
   assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
   const largeTools = (await f.request('tools/list')).tools;
@@ -791,11 +835,17 @@ test('large tool lists compact descriptions only in projection', deadline, async
     },
   });
   assert.deepEqual(f.allowed.parameters, original);
+  for (const [index, tool] of ptcTools.entries()) {
+    const projected = largeTools.find(item => item.name === tool.name);
+    assert.equal(projected.description, tool.description);
+    assert.deepEqual(projected.inputSchema, ptcSchema);
+    assert.deepEqual(tool.parameters, index === 0 ? { ...ptcSchema, description: tool.description } : ptcSchema);
+  }
   f.authorize();
   assert.deepEqual(await f.call('allowed'), { content: [{ type: 'text', text: 'ok' }] });
 });
 
-test('catalog dedupe is exact, preserves safety text, and removes only a complete edge paragraph', deadline, async t => {
+test('catalog dedupe is exact, preserves safety text, and removes only a complete paragraph', deadline, async t => {
   const f = await fixture(t);
   const safety = 'Lead.\n\nUse this tool only after approval.\n\nNever expose secrets.';
   const crlf = safety.replace(/\n\n/g, '\r\n\r\n');
@@ -817,6 +867,11 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     ['leading paragraph with a single line break', wrapped, 'Lead.\nUse this tool only after approval.', true],
     ['trailing paragraph under budget', 'Intro.\n\nTail.', 'Tail.', true],
     ['trailing paragraph CRLF under budget', 'Intro.\r\n\r\nTail.', 'Tail.', true],
+    ['middle paragraph under budget', 'Intro.\n\nMiddle.\n\nTail.', 'Middle.', true],
+    ['middle paragraph CRLF under budget', 'Intro.\r\n\r\nMiddle.\r\n\r\nTail.', 'Middle.', true],
+    ['middle paragraph with repeated blank separators', 'Intro.\n\n \t\n\nMiddle.\r\n\r\n \t\r\n\r\nTail.', 'Middle.', true],
+    ['middle near match', 'Intro.\n\nMiddle. extra\n\nTail.', 'Middle.', false],
+    ['middle paragraph with an internal blank', 'Intro.\n\nMiddle.\n\nInner.\n\nTail.', 'Middle.\n\nInner.', false],
     ['trailing near match', 'Intro.\n\nTail. extra', 'Tail.', false],
     ['trailing paragraph with an internal blank', 'Intro.\n\nTail.\n\nExtra.', 'Tail.\n\nExtra.', false],
     ['complete repeated paragraph dedupes before threshold', `${repeatedLead}\n\nNever expose secrets.`, repeatedLead, true],
@@ -826,6 +881,8 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     ['only complete leading paragraph remains after compression', compactedLead, 'Read files.', true, true, 'Read files.'],
     ['leading paragraph restored after compression', lostLead, 'Read files. Extra context.', false, true, 'Read files.'],
     ['trailing paragraph restored after compression', `${'detail. '.repeat(8192)}\n\nTail context.`, 'Tail context.', false, true, 'detail.'],
+    ['middle paragraph dedupes before threshold', `Intro.\n\n${'middle. '.repeat(4500)}\n\nTail.`, 'middle. '.repeat(4500), true],
+    ['middle paragraph restored after compression', `Intro.\n\n${'middle. '.repeat(8192)}\n\nTail.`, 'middle. '.repeat(8192), false, true, 'Intro.'],
     ['single-line description becomes exact after compression', `Read files. ${'detail. '.repeat(8192)}`, 'Read files.', true, true, 'Read files.'],
     ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, true, safety],
   ];
@@ -849,10 +906,20 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
   }
 });
 
-test('catalog removes only an unaliased same-name top-level schema title', deadline, async t => {
+test('catalog removes only exact unaliased top-level and nonempty direct property schema titles', deadline, async t => {
   const f = await fixture(t);
+  const shared = { type: 'string', title: 'shared_a', description: 'shared', minLength: 1 };
   const same = { name: 'title_same', description: 'Same title.', parameters: {
-    type: 'object', title: 'title_same', required: ['title'], properties: { title: { type: 'string' } },
+    type: 'object', title: 'title_same', required: ['title'], properties: {
+      title: { type: 'string', title: 'title', description: 'same', properties: {
+        nested: { type: 'string', title: 'nested' },
+      } },
+      case: { type: 'string', title: 'CASE' },
+      spaced: { type: 'string', title: ' spaced ' },
+      '': { type: 'string', title: '' },
+      '   ': { type: 'string', title: '   ' },
+      shared_a: shared, shared_b: shared,
+    }, default: { sample: shared }, examples: [shared],
   } };
   const different = { name: 'title_different', description: 'Different title.', parameters: {
     type: 'object', title: 'not_title_different', required: ['value'], properties: { value: { type: 'string' } },
@@ -869,7 +936,13 @@ test('catalog removes only an unaliased same-name top-level schema title', deadl
   const projectedSame = listed.find(tool => tool.name === same.name);
   const projectedDifferent = listed.find(tool => tool.name === different.name);
   const projectedAliased = listed.find(tool => tool.inputSchema.title === aliased.name);
-  assert.deepEqual(projectedSame.inputSchema, { type: 'object', required: ['title'], properties: { title: { type: 'string' } } });
+  const expected = structuredClone(same.parameters);
+  delete expected.title;
+  expected.properties.title = { ...expected.properties.title };
+  delete expected.properties.title.title;
+  expected.properties.shared_a = { ...expected.properties.shared_a };
+  delete expected.properties.shared_a.title;
+  assert.deepEqual(projectedSame.inputSchema, expected);
   assert.deepEqual(projectedDifferent.inputSchema, different.parameters);
   assert.deepEqual(projectedAliased.inputSchema, aliased.parameters);
   assert.equal(same.parameters.title, same.name);
@@ -934,7 +1007,7 @@ test('MCP appends only matched-result repeat notices, once, preserving errors an
   assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'tool output' }] });
 });
 
-test('MCP forwards exact PTC deferred contexts only on matched successful top-level run tools', deadline, async t => {
+test('MCP forwards validated PTC deferred contexts only on matched top-level run tools', deadline, async t => {
   const f = await fixture(t);
   for (const name of ['run_code', 'cua_run_code']) {
     const tool = schema(name);
@@ -965,11 +1038,12 @@ test('MCP forwards exact PTC deferred contexts only on matched successful top-le
   const probe = f.services.attachments;
   assert.ok(probe !== f.services.attachments && probe.readImageRequest !== probe.readImageRequest);
   f.services.llm = { fileRequestText(input) { assert.deepEqual(input, file); return 'nested file text'; } };
-  const call = async (name, additionalContexts, { isError = false, batch = [], other = [], content } = {}) => {
+  const call = async (name, additionalContexts, { isError = false, batch = [], other = [], content, error } = {}) => {
     const outer = content ?? [{ type: 'text', text: isError ? 'outer failed' : 'outer ok' }];
     f.tools.execute = async ({ calls }) => ({ results: [
       { callId: 'other-call', result: { isError: false, content: [text('other')], additionalContexts: other } },
-      { callId: calls[0].id, result: { isError, content: outer, additionalContexts } },
+      { callId: calls[0].id, result: { isError, content: outer, additionalContexts,
+        ...(error === undefined ? {} : { error }) } },
     ], additionalContexts: batch, concluded: false });
     f.authorize(name);
     return f.call(name, undefined, { n: 1 });
@@ -985,10 +1059,27 @@ test('MCP forwards exact PTC deferred contexts only on matched successful top-le
   assert.deepEqual(reads, [imageRef]);
   assert.deepEqual(await call('cua_run_code', [ptc([text('cua nested text'), { type: 'image', attachment: plain }])]),
     { content: [text('outer ok'), text('cua nested text'), { type: 'image', data: 'Ag==', mimeType: 'image/png' }] });
+  const switchFailure = { message: 'code run failed (abort): The workspace root changed to "/checkout". The current program was stopped.\nCaptured output:\nentered checkout',
+    info: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' } };
+  for (const name of ['run_code', 'cua_run_code']) {
+    assert.deepEqual(await call(name, [ptc([text('entered checkout')])], { isError: true, error: switchFailure }),
+      { isError: true, content: [text('outer failed'), text('entered checkout')] });
+  }
+  const ordinaryAbort = { message: 'code run failed (abort): execution canceled\nThe workspace root changed to "/checkout". The current program was stopped.',
+    info: { name: 'CodeRunFailedError', code: 'CODE_RUN_FAILED' } };
+  assert.deepEqual(await call('run_code', [ptc([text('entered checkout')])], { isError: true, error: ordinaryAbort }),
+    { isError: true, content: [text('outer failed')] });
+  const beforeFailedReads = reads.length;
+  for (const [context, error] of [
+    [ptc([text('entered checkout')]), { ...switchFailure, info: { name: 'OtherError', code: 'CODE_RUN_FAILED' } }],
+    [ptc([text('entered checkout'), { type: 'image', attachment: plain }]), switchFailure],
+    [{ ...ptc([text('entered checkout')]), source: { kind: 'ptc-mode', form: 'notice' } }, switchFailure],
+  ]) assert.deepEqual(await call('run_code', [context], { isError: true, error }),
+    { isError: true, content: [text('outer failed')] });
+  assert.equal(reads.length, beforeFailedReads, 'failed PTC contexts do not read attachments');
   const outer = { content: [text('outer ok')] };
   const valid = ptc([{ type: 'image', attachment: plain }]);
   for (const context of [
-    ptc([text('plain only')]),
     ptc([{ type: 'image', data: 'AQ==', mimeType: 'image/png' }]),
     ptc([{ type: 'image', attachment: plain }, { type: 'audio', data: 'x' }]),
     ptc([{ type: 'image', attachment: plain }, { type: 'file', attachment: { ...file, attachmentId: 'bad' } }]),
@@ -996,6 +1087,10 @@ test('MCP forwards exact PTC deferred contexts only on matched successful top-le
     { ...valid, source: { kind: 'ptc-mode', form: 'notice' } },
     { ...valid, source: { kind: 'other' } },
   ]) assert.deepEqual(await call('run_code', [context]), outer);
+  assert.deepEqual(await call('run_code', [ptc([text('plain only')])]),
+    { content: [text('outer ok'), text('plain only')] });
+  assert.deepEqual(await call('run_code', [ptc([{ type: 'file', attachment: file }])]),
+    { content: [text('outer ok'), text('nested file text')] });
   assert.deepEqual(await call('allowed', [valid]), outer);
   assert.deepEqual(await call('run_code', [valid], { isError: true }), { isError: true, content: [text('outer failed')] });
   assert.deepEqual(await call('run_code', [], { other: [valid], batch: [valid] }), outer);
@@ -1123,9 +1218,18 @@ test('MCP strips terminal noise only for exact host terminal outputs, preserves 
   for (const name of ['allowed', 'bash_output', 'job_output']) {
     assert.deepEqual(await run([{ type: 'text', text: ordinary }], name), [{ type: 'text', text: ordinary }]);
   }
-  for (const kept of ['before\u001b]still-after', 'before\u009dstill-after', 'before\u001bPstill-after']) {
+  for (const kept of ['before\u001b]still-after', 'before\u001bPstill-after']) {
     assert.deepEqual(await run([{ type: 'text', text: kept }], 'bash'), [{ type: 'text', text: kept }]);
   }
+  const c1Bel = 'before\u009Dhidden\u0007after';
+  const c1St = 'before\u0090hidden\u009Cafter';
+  assert.deepEqual(await run([{ type: 'text', text: c1Bel }], 'bash'), [{ type: 'text', text: 'beforeafter' }]);
+  assert.deepEqual(await run([{ type: 'text', text: c1St }], 'bash'), [{ type: 'text', text: 'beforeafter' }]);
+  assert.deepEqual(await run([{ type: 'text', text: 'before\u009Dhidden\u0007mid\u0090still-open' }], 'bash'),
+    [{ type: 'text', text: 'beforemid\u0090still-open' }]);
+  assert.deepEqual(await run([{ type: 'text', text: 'before\u0090hidden\u009Cmid\u009Dstill-open' }], 'bash'),
+    [{ type: 'text', text: 'beforemid\u009Dstill-open' }]);
+  assert.deepEqual(await run([{ type: 'text', text: c1Bel }]), [{ type: 'text', text: c1Bel }]);
   assert.deepEqual(await run([{ type: 'text', text: 'before\u001bPpayload\u001b\\after' }], 'bash'),
     [{ type: 'text', text: 'beforeafter' }]);
   assert.deepEqual(await run([{ type: 'text',

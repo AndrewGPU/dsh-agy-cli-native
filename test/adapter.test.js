@@ -279,6 +279,38 @@ test('dense output keeps its first delta, order and block boundaries', fakeCliTe
   }, {}, { trace: true });
 });
 
+test('fiber signal aborts in-flight prompts and blocks new requests before dispose', fakeCliTest, async () => {
+  const lifecycle = new AbortController();
+  await withPeer(`if (method === 'session/prompt' && !memo.prompted &&
+      params.prompt?.some(part => part.text === 'first')) {
+    memo.prompted = true;
+    chunk('message', 'first response block');
+  } else if (method === 'session/prompt') {
+    chunk('message', 'replacement reply');
+    respond({ stopReason: 'end_turn' });
+  }`, async ({ adapter, stream, transcript, settings }) => {
+    const first = stream('first', { sessionId: 'fiber-first' });
+    assert.deepEqual(await first.next(), { done: false, value: { type: 'block-start', index: 0, blockType: 'text' } });
+    assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, 1,
+      'the first prompt must be sent before fiber cancellation');
+    lifecycle.abort();
+    await assert.rejects(first.next(), { code: 'ABORTED' });
+    await assert.rejects(collect(stream('second', { sessionId: 'fiber-second' })), { code: 'ABORTED' });
+    await assert.rejects(adapter.listModels(), { code: 'ABORTED' });
+    assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, 1,
+      'fiber cancellation must prevent a new prompt before normal disposal');
+    await adapter.dispose();
+    const replacementLifecycle = new AbortController();
+    const replacement = createAdapter(class {}, { fiber: { signal: replacementLifecycle.signal } }, settings);
+    try {
+      const events = await collect(replacement.stream({ provider, model: 'fake-fast', sessionId: 'replacement', messages: [user('replacement')] }));
+      assert.equal(events.at(-1)?.type, 'finish', 'a replacement adapter must not inherit the old abort');
+    } finally {
+      await replacement.dispose();
+    }
+  }, { fiber: { signal: lifecycle.signal } }, { trace: true });
+});
+
 test('cold start snapshots nested text and attachment data in shallow-frozen messages', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     chunk('message', 'reply');
@@ -436,6 +468,40 @@ test('verified incremental batch keeps new real user images current but never re
       assert.match(blockedPrompts[index].prompt.map(part => part.text ?? '').join(''),
         new RegExp(`\\[image "${id}": historical attachment; bytes not replayed\\]`));
     }
+  }, ctx, { trace: true });
+});
+
+test('failed default-effort restoration cannot cold-replay verified binary history', fakeCliTest, async () => {
+  const ctx = { get: name => name === 'attachments' ? {
+    readImageRequest() { return { data: Uint8Array.of(1), mediaType: 'image/png' }; },
+  } : undefined };
+  await withPeer(`if (method === 'initialize') { respond({ protocolVersion: 1, agentCapabilities: {
+    promptCapabilities: { image: true } } }); continue; }
+  if (method === 'session/set_config_option' && params.configId === 'thought_level') {
+    effort = params.value;
+    const options = config();
+    if (memo.prompts >= 2 && params.value === 'high') options[1].currentValue = 'max';
+    respond({ configOptions: options }); continue;
+  }
+  if (method === 'session/prompt') { memo.prompts = (memo.prompts ?? 0) + 1;
+    chunk('message', 'reply'); respond({ stopReason: 'end_turn' }); }`,
+  async ({ stream, transcript }) => {
+    const old = { role: 'user', source: { kind: 'user' }, content: [
+      { type: 'image', attachment: { attachmentId: 'old', name: 'old' } },
+    ] };
+    const reply = message('assistant', 'reply');
+    const run = (messages, reasoningEffort) => collect(stream('', {
+      model: 'fake-pro', reasoningEffort, sessionId: 'effort-restore-image', messages,
+    }));
+    await run([old], 'high');
+    const h2 = [old, reply, user('next')];
+    await run(h2, 'max');
+    await assert.rejects(run([...h2, reply, user('follow')]), { code: 'AGY_LOAD_REATTACH_REQUIRED' });
+    const rows = await transcript();
+    assert.equal(rows.filter(row => row.method === 'session/prompt').length, 2,
+      'failed restoration must not submit a cold prompt');
+    assert.equal(rows.filter(row => row.method === 'session/new').length, 1,
+      'failed restoration must not create a replacement session');
   }, ctx, { trace: true });
 });
 
@@ -1289,7 +1355,9 @@ test('parked CLI eviction preserves binary history across text turns', fakeCliTe
   }, host.ctx, { trace: true, maxProcesses: 2 });
 });
 
-test('parked CLI eviction retains executed tool history without binary input', fakeCliTest, async t => {
+for (const image of [false, true]) test(image
+  ? 'parked CLI eviction retains executed tool history and tool images'
+  : 'parked CLI eviction retains executed tool history without binary input', fakeCliTest, async t => {
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
   const host = resumeToolHost();
   let executions = 0;
@@ -1297,7 +1365,8 @@ test('parked CLI eviction retains executed tool history without binary input', f
   host.services.tools.execute = async ({ calls }) => {
     executions++;
     return { results: [{ callId: calls[0].id, result: { isError: false,
-      content: [{ type: 'text', text: 'result' }] } }] };
+      content: [image ? { type: 'image', data: 'AQ==', mimeType: 'image/png' }
+        : { type: 'text', text: 'result' }] } }] };
   };
   await withPeer(`if (method === 'initialize') {
     respond({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} },
@@ -1331,7 +1400,7 @@ test('parked CLI eviction retains executed tool history without binary input', f
     await memo.post('tools/call', { name: 'eligible', arguments: { n: 1 } });
     update('tool_call_update', { toolCallId: memo.call.toolCallId, status: 'completed' });
     chunk('message', String(process.pid)); send({ id: memo.promptId, result: { stopReason: 'end_turn' } });
-  }`, async ({ stream }) => {
+  }`, async ({ stream, transcript }) => {
     const signal = new AbortController().signal;
     await host.bind(signal);
     const first = await collect(stream('A', { signal, tools: [host.tool] }));
@@ -1345,7 +1414,21 @@ test('parked CLI eviction retains executed tool history without binary input', f
     await closed;
     assert.equal(toolChild.exitCode, null);
     assert.equal(toolChild.killed, false);
-  }, host.ctx, { maxProcesses: 2 });
+    if (image) {
+      const disconnected = once(toolChild, 'close');
+      toolChild.stdin.end();
+      await disconnected;
+      const followSignal = new AbortController().signal;
+      await host.bind(followSignal);
+      await assert.rejects(collect(stream('follow', { sessionId: 'test-session', signal: followSignal, tools: [host.tool],
+        messages: [user('A'), message('assistant', String(toolPid)), user('follow')] })),
+        { code: 'AGY_LOAD_REATTACH_REQUIRED' });
+      assert.equal(executions, 1, 'tool image history must not execute again after disconnect');
+      const after = await transcript();
+      assert.equal(after.filter(row => row.method === 'session/prompt').length, 3,
+        'reattachment failure must not send a second prompt');
+    }
+  }, host.ctx, { trace: true, maxProcesses: 2 });
 });
 
 test('parked CLI eviction prefers closed sessions for full pools and pool shrink', fakeCliTest, async t => {
@@ -1717,9 +1800,10 @@ test('tool turns spawn one isolated warm CLI only with spare capacity', fakeCliT
 
 test('closed verified binary sessions require reattachment, but plain text cold-rebuilds', fakeCliTest, async t => {
   const spawn = t.mock.method(ChildProcess.prototype, 'spawn');
-  for (const { tools, binary, expectError } of [
+  for (const { tools, binary, expectError, effortOnly = false } of [
     { tools: true, binary: true, expectError: true },
     { tools: false, binary: true, expectError: true },
+    { tools: false, binary: true, expectError: true, effortOnly: true },
     { tools: false, binary: false, expectError: false },
   ]) {
     const host = resumeToolHost();
@@ -1736,7 +1820,8 @@ test('closed verified binary sessions require reattachment, but plain text cold-
       const input = { role: 'user', source: { kind: 'user' }, content: [
         ...(binary ? [{ type: 'image', attachment: { attachmentId: 'old' } }] : []),
         { type: 'text', text: 'alpha' }] };
-      const opts = { signal, sessionId: 'test-session', tools: tools ? [host.tool] : [], messages: [input] };
+      const opts = { signal, sessionId: 'test-session', tools: tools ? [host.tool] : [], messages: [input],
+        ...(effortOnly ? { model: 'fake-pro', reasoningEffort: 'high' } : {}) };
       await collect(stream('alpha', opts));
       const child = spawn.mock.calls.at(-1).this;
       const closed = once(child, 'close');
@@ -1748,6 +1833,7 @@ test('closed verified binary sessions require reattachment, but plain text cold-
         ? { type: 'image', attachment: { attachmentId: 'current' } }
         : { type: 'text', text: 'beta' };
       const next = collect(stream('beta', { ...opts, signal: nextSignal,
+        ...(effortOnly ? { reasoningEffort: 'max' } : {}),
         messages: [input, message('assistant', 'reply'), { role: 'user', source: { kind: 'user' }, content: [current] }] }));
       if (expectError) await assert.rejects(next, { code: 'AGY_LOAD_REATTACH_REQUIRED' });
       else await next;
@@ -2222,6 +2308,8 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
   const notices = {
     attempt: ['⚠️ API error (attempt 3): ', 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted...'],
     attemptSequence: [`${quotaAttempt}\r\n\r\n`, authAttempt],
+    attemptSequenceInterrupted: [`${quotaAttempt}\r\n\r\n`, `${authAttempt}\n\n⚠️ The stream was `,
+      'interrupted. Please continue the task you were working on.'],
     quotaExact: [quotaAttempt],
     authExact: [authAttempt],
     usageLimit: ['⚠️ 5-hour usage limit reached. Resets in 2h10m.'],

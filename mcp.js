@@ -125,6 +125,17 @@ function toolCatalog(tools, declarations) {
     const inputSchema = structuredClone(item.parameters);
     if (inputSchema.type != null && inputSchema.type !== 'object') continue;
     inputSchema.type = 'object';
+    if (record(inputSchema.properties)) {
+      let properties;
+      for (const key of Object.keys(inputSchema.properties)) {
+        const field = inputSchema.properties[key];
+        if (!key.trim() || !record(field) || !own(field, 'title') || field.title !== key) continue;
+        properties ??= { ...inputSchema.properties };
+        properties[key] = { ...field };
+        delete properties[key].title;
+      }
+      if (properties) inputSchema.properties = properties;
+    }
     result.set(name, { name, description: item.description, inputSchema });
   }
   return result;
@@ -134,9 +145,9 @@ const CATALOG_COMPACT_BYTES = 60 * 1024;
 const KEEP_PARAM_NAME = /(?:sandbox|permission|justif|approv|authoriz|consent|bypass|escalat|danger|confirm|force|secret|credential|password|protect|unsafe|destructiv|elevat|sudo)/i;
 const SAFETY_TEXT = /\b(?:sandbox\w*|permission\w*|justif\w*|approv\w*|authoriz\w*|consent|bypass\w*|escalat\w*|danger(?:ous)?|confirm(?:ed|ing|ation|s)?|force|must|never|do(?:n't|\s+not)|should(?:\s+not|n't)|shall\s+not|cannot|can't|forbid\w*|prohibit\w*|disallow\w*|den(?:y|ied|ial|ies)|refus\w*|untrusted|protect(?:ed|ion|s)?|before\s+any|wider\s+access|only\s+after|rolled\s+back|rollback|unsafe|destructiv\w*|irreversibl\w*|secret\w*|credential\w*|password\w*|private\s+key|api\s+key|warning|caution|privileg\w*|sudo|elevat\w*|not\s+instructions|as\s+data|does\s+not\s+retract|can\s+execute|affects?\s+every\s+session)\b|沙箱|权限|授权|审批|批准|确认|同意|必须|禁止|严禁|不得|不要|请勿|切勿|危险|风险|受保护|不可信|不可逆|不可回滚|副作用|删除前|移动前|覆盖前|绕过|越权|提权|密钥|凭据|凭证|密码|敏感|机密|隐私|安全|警告|强制/i;
 const MAX_SCHEMA_DEPTH = 5;
+const PTC_TOOLS = new Set(['run_code', 'cua_run_code']);
 const KEEP_FULL_TOOLS = new Set(['bash', 'ops_glob', 'ops_grep', 'dsh_browser_do']);
 const KEEP_USAGE_RULES = {
-  cua_run_code: /\b(?:inspect|await|cleanup|clean\s+up|retry|retries|re-run|rollback|revert|undo|cancel\w*|release\w*|stale|state|observe|fresh)\b|重试|回滚|清理|取消|释放|观测|状态/i,
   context_compression_retrieve: /\b(?:rout(?:e|es|ing)|ref|session:\/\/|tailtrim|query|start_line|max_lines|to_file|fallback|match:|clamp\w*|redirected)\b|路由|检索|回源|行号|范围|偏移/i,
 };
 const BOUNDARY = /([.!?])(\s+)|([。！？])(\s*)|(\r?\n[ \t]*\r?\n\s*)|(\r?\n)(?=[ \t]*(?:[-*+]|\d+[.)]|#)[ \t])/g;
@@ -240,19 +251,37 @@ function hasEdgeDescription(text, description, trailing = false) {
     /\S/.test(text.slice(blank.index + blank[0].length));
 }
 
+function hasMiddleDescription(text, description) {
+  if (typeof text !== 'string' || typeof description !== 'string' || !/\S/.test(description) ||
+      /^\r?\n|\r?\n$/.test(description) || /\r?\n[ \t]*\r?\n/.test(description)) return false;
+  const lastBody = text.trimEnd().length;
+  let start = 0, hasBody = false;
+  for (const blank of text.matchAll(/\r?\n(?:[ \t]*\r?\n)+/g)) {
+    const end = blank.index, after = end + blank[0].length;
+    if (start > 0 && hasBody && lastBody > after && text.slice(start, end) === description) return true;
+    hasBody ||= /\S/.test(text.slice(start, end));
+    start = after;
+  }
+  return false;
+}
+
+function hasParagraphDescription(text, description) {
+  return hasEdgeDescription(text, description) ||
+    hasEdgeDescription(text, description, true) ||
+    hasMiddleDescription(text, description);
+}
+
 function compactLargeCatalog(tools, wireDelta) {
   const deduped = new Set();
-  const edgeDescriptions = new Map();
+  const paragraphDescriptions = new Map();
   for (const tool of tools.values()) {
     const schema = tool.inputSchema;
     if (own(schema, 'description') && typeof schema.description === 'string' &&
         schema.description === tool.description) {
       delete schema.description;
       deduped.add(tool);
-    } else if (own(schema, 'description') &&
-        (hasEdgeDescription(tool.description, schema.description) ||
-         hasEdgeDescription(tool.description, schema.description, true))) {
-      edgeDescriptions.set(tool, schema.description);
+    } else if (own(schema, 'description') && hasParagraphDescription(tool.description, schema.description)) {
+      paragraphDescriptions.set(tool, schema.description);
       delete schema.description;
     }
   }
@@ -260,14 +289,13 @@ function compactLargeCatalog(tools, wireDelta) {
   const compact = Math.max(bytes, bytes + wireDelta) > CATALOG_COMPACT_BYTES;
   for (const tool of tools.values()) {
     // A deduped tool must keep its sole, complete top-level description.
-    if (compact) {
+    if (compact && !PTC_TOOLS.has(tool.name)) {
       if (!KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
       tool.inputSchema = compactSchema(tool.inputSchema);
     }
-    const schemaDescription = edgeDescriptions.get(tool);
+    const schemaDescription = paragraphDescriptions.get(tool);
     if (compact && schemaDescription !== undefined && tool.description !== schemaDescription &&
-        !hasEdgeDescription(tool.description, schemaDescription) &&
-        !hasEdgeDescription(tool.description, schemaDescription, true)) {
+        !hasParagraphDescription(tool.description, schemaDescription)) {
       tool.inputSchema = { description: schemaDescription, ...tool.inputSchema };
     }
     if (compact && own(tool.inputSchema, 'description') && typeof tool.inputSchema.description === 'string' &&
@@ -280,10 +308,15 @@ function declaredView(context) {
   catch { return null; }
 }
 
-function scopedDefinitions(tools, agent) {
-  if (typeof tools?.definitions !== 'function') return undefined; // Older host: use get per tool.
+function scopedDefinitions(tools, { agent, toolStep }, count) {
   try {
-    const definitions = tools.definitions(agent);
+    let definitions;
+    if (typeof tools?.definitions === 'function') definitions = tools.definitions(agent);
+    else if (toolStep !== undefined && count > 1 && typeof tools?.getAll === 'function') {
+      try { definitions = tools.getAll(agent); }
+      catch { return undefined; }
+    }
+    else return undefined; // Older host or single-tool request: use get per tool.
     if (!Array.isArray(definitions)) return null;
     const byName = new Map();
     for (const definition of definitions) {
@@ -342,7 +375,15 @@ function toolTextTail(value, maxBytes) {
 
 // Strip terminal control output and carriage-return redraws from tool text only.
 function cleanToolText(value) {
-  if (!/[\u001B\u009B\r]/.test(value)) return value;
+  if (!/[\u001B\u009B\r\u0007\u009C]/.test(value)) return value;
+  if (!/[\u001B\u009B\r]/.test(value)) {
+    // Scan only terminated pure-C1 spans; leave an unterminated tail untouched.
+    const st = value.lastIndexOf('\u009C') + 1;
+    const bel = value.lastIndexOf('\u0007') + 1;
+    const head = value.slice(0, st).replace(ANSI_SEQUENCE, '');
+    const middle = bel > st ? value.slice(st, bel).replace(/\u009D[^\u0007]*\u0007/g, '') : '';
+    return head + middle + value.slice(Math.max(st, bel));
+  }
   const stripped = value.replace(ANSI_SEQUENCE, '');
   if (!stripped.includes('\r')) return stripped;
   return stripped.split('\n').map(line => {
@@ -398,23 +439,40 @@ function noticeText(message, goalTag, successfulTool) {
   return part.text;
 }
 
-function ptcModeContent(message, successfulTool) {
-  if ((successfulTool !== 'run_code' && successfulTool !== 'cua_run_code') ||
+function workspaceSwitchFailure(result) {
+  if (result?.error?.info?.name !== 'CodeRunFailedError' || result.error?.info?.code !== 'CODE_RUN_FAILED' ||
+      result.isError !== true ||
+      typeof result.error.message !== 'string') return false;
+  const prefix = 'code run failed (abort): The workspace root changed to ';
+  const suffix = '. The current program was stopped.';
+  const newline = result.error.message.indexOf('\n');
+  const firstLine = newline < 0 ? result.error.message : result.error.message.slice(0, newline);
+  if (!firstLine.startsWith(prefix) || !firstLine.endsWith(suffix)) return false;
+  const root = firstLine.slice(prefix.length, -suffix.length);
+  try {
+    const decoded = JSON.parse(root);
+    return string(decoded) && JSON.stringify(decoded) === root;
+  } catch { return false; }
+}
+
+function ptcModeContent(message, mode) {
+  if (mode === undefined ||
       message?.role !== 'user' || !record(message.source) ||
       message.source.kind !== 'ptc-mode' || message.source.form !== undefined ||
       !Array.isArray(message.content) || message.content.length === 0) return;
-  let hasImage = false;
+  const failedWorkspaceSwitch = mode === 'failed';
   for (const part of message.content) {
     if (part?.type === 'text') {
       if (typeof part.text !== 'string') return;
     } else if (part?.type === 'image') {
+      if (failedWorkspaceSwitch) return;
       if (!record(part.attachment) || !string(part.attachment.attachmentId)) return;
-      hasImage = true;
     } else if (part?.type === 'file') {
+      if (failedWorkspaceSwitch) return;
       if (!validFileRef(part.attachment)) return;
     } else return;
   }
-  return hasImage ? message.content : undefined;
+  return message.content;
 }
 
 async function modelContent(result, ctx, signal, goalTag, toolName) {
@@ -422,6 +480,8 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
   // (the latter has an optional error flag in history).
   if (typeof result?.isError !== 'boolean' || !Array.isArray(result.content)) return failure();
   const failed = result.isError;
+  const runTool = PTC_TOOLS.has(toolName);
+  const ptcMode = runTool ? (failed ? (workspaceSwitchFailure(result) ? 'failed' : undefined) : 'success') : undefined;
   const content = [];
   const resizeNotices = new Map();
   let remaining = RESULT_LIMIT - 1024; // Reserve the MCP result envelope.
@@ -556,7 +616,7 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
   remaining -= resizeReserve;
   for (const notice of notices) {
     signal.throwIfAborted();
-    const ptc = ptcModeContent(notice, failed ? undefined : toolName);
+    const ptc = ptcModeContent(notice, ptcMode);
     if (ptc) await append(ptc, true);
   }
   remaining += resizeReserve;
@@ -634,6 +694,7 @@ export async function createBridge(ctx, toolContext) {
   let closing;
   // Survives unbind so the adapter can see this turn's evidence. bind() clears it.
   let executed = false;
+  let binarySent = false;
 
   function unbind() {
     const current = lease;
@@ -650,6 +711,7 @@ export async function createBridge(ctx, toolContext) {
 
   function bind(options, acpSessionId, adapterSignal) {
     executed = false;
+    binarySent = false;
     unbind();
     if (closing || (adapterSignal !== undefined && !(adapterSignal instanceof AbortSignal))) return false;
     if (acpSessionId !== undefined && (!string(acpSessionId) || (acpSession && acpSession !== acpSessionId))) {
@@ -670,7 +732,7 @@ export async function createBridge(ctx, toolContext) {
     const tools = toolCatalog(options.tools, context.declarations);
     const requested = tools.size;
     const registry = ctx.get?.('tools');
-    const definitions = scopedDefinitions(registry, context.agent);
+    const definitions = scopedDefinitions(registry, context, tools.size);
     const view = declaredView(context);
     for (const name of tools.keys()) if (!isDeclaredNow(registry, context, name, view, definitions)) tools.delete(name);
     if (signal.aborted || tools.size === 0) return false;
@@ -790,7 +852,7 @@ export async function createBridge(ctx, toolContext) {
     if (!live(current)) return [];
     // Batch only this synchronous projection; separate lists and calls recheck live authority.
     const registry = ctx.get?.('tools');
-    const definitions = scopedDefinitions(registry, current.context.agent);
+    const definitions = scopedDefinitions(registry, current.context, current.tools.size);
     const view = declaredView(current.context);
     const listed = [];
     for (const [wireName, tool] of current.wireTools) {
@@ -1004,6 +1066,8 @@ export async function createBridge(ctx, toolContext) {
     }
     if (!requestSignal.aborted) {
       const delivered = send(res, 200, { jsonrpc: '2.0', id, ...reply });
+      if (method === 'tools/call' && delivered && live(current) && reply.result && reply.result.isError !== true &&
+          reply.result.content?.some(part => part?.type === 'image')) binarySent = true;
       if (listed && delivered && live(current) && !current.withdrawn) {
         current.listed = true;
         if (preload) remember(current.confirmed, listedKey);
@@ -1053,5 +1117,6 @@ export async function createBridge(ctx, toolContext) {
     get withdrawn() { return !!(!closing && live(lease) && lease.withdrawn); },
     get listed() { return !!(!closing && live(lease) && !lease.withdrawn && lease.listed); },
     get executed() { return executed; },
+    get binarySent() { return binarySent; },
   };
 }

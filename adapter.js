@@ -154,8 +154,12 @@ function isUpstreamErrorNotice(text) {
   const paren = '(?:\\s*\\(\\s*429\\s*\\))?';
   const warning = '(?:⚠\\uFE0F?\\s*)?';
   const attemptNotice = /^⚠\uFE0F?\s*API error \(attempt [1-9]\d*\):\s*(?:RESOURCE_EXHAUSTED \(code 429\): Resource has been exhausted(?: \(e\.g\. check quota\)\.|\.\.\.|\.)|UNAUTHENTICATED \(code 401\): Token expired\.)$/i;
+  const interruptedNotice = /^⚠\uFE0F? The stream was interrupted\. Please continue the task you were working on\.$/;
   if (/[\r\n]/.test(value)) {
-    return value.split(/[\r\n]+/).every(line => !line.trim() || attemptNotice.test(line.trim()));
+    const lines = value.split(/[\r\n]+/).map(line => line.trim()).filter(Boolean);
+    return lines.every(line => attemptNotice.test(line))
+      || (lines.length > 1 && interruptedNotice.test(lines.at(-1))
+        && lines.slice(0, -1).every(line => attemptNotice.test(line)));
   }
   return new RegExp(`^(?:⚠\\uFE0F?\\s*)?API\\s+error\\s*[:：-]\\s*${list}${paren}\\s*[.!]?$`, 'i').test(value)
     || attemptNotice.test(value)
@@ -167,7 +171,7 @@ function isUpstreamErrorNotice(text) {
     || new RegExp(`^${warning}Verification Required\\.?$`).test(value)
     || new RegExp(`^${warning}Individual quota reached\\. Please upgrade your subscription[^\\r\\n]{0,200}$`).test(value)
     || /^⚠\uFE0F? 5-hour (?:third-party )?usage limit reached\. Resets in (?:\d{1,2}h(?:\d{1,2}m)?|\d{1,3}m)\.$/.test(value)
-    || /^⚠\uFE0F? The stream was interrupted\. Please continue the task you were working on\.$/.test(value);
+    || interruptedNotice.test(value);
 }
 
 function finishReason(stop) {
@@ -184,6 +188,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   const entries = new Set();
   const parked = new Map();
   const activeTurns = new Set();
+  // Capture the execution signal once while the plugin fiber is active. Older
+  // hosts do not expose a fiber, so their adapter behavior remains unchanged.
+  let fiberSignal;
+  try { fiberSignal = ctx?.fiber?.signal; } catch { /* legacy host */ }
   const toolContext = captureToolContext(ctx);
   let currentConfig;
   let cache;
@@ -194,6 +202,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   let stopListener;
 
   function checkLive(signal) {
+    if (fiberSignal?.aborted) throw failure('ABORTED');
     ensureRunning(signal);
     if (disposed) throw failure('CLOSED');
   }
@@ -280,6 +289,18 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
   function closeSoon(entry) { void close(entry).catch(() => {}); }
 
+  // Fiber teardown is routed through the adapter's local controllers once. This
+  // avoids attaching every catalog waiter to a long-lived lifecycle signal.
+  function abortFiber() {
+    for (const turn of activeTurns) turn.controller.abort();
+    stopCatalogLoad();
+    for (const entry of entries) closeSoon(entry);
+  }
+  if (fiberSignal) {
+    if (fiberSignal.aborted) abortFiber();
+    else fiberSignal.addEventListener('abort', abortFiber, { once: true });
+  }
+
   async function stopSessions(request) {
     const ids = new Set();
     if (Array.isArray(request?.sessionIds)) {
@@ -307,7 +328,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   }
 
   function startWarm(backend) {
-    if (warm || disposed || backend !== currentConfig.backend || entries.size >= currentConfig.maxProcesses) return;
+    if (warm || disposed || fiberSignal?.aborted || backend !== currentConfig.backend || entries.size >= currentConfig.maxProcesses) return;
     const slot = { backend };
     warm = slot;
     // This only spawns a fresh process. No ACP request, bridge, or session exists yet.
@@ -678,6 +699,8 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       let updateEffort = false;
       let resumeTools = false;
       let restoring = false;
+      let effortOnly = false;
+      let binaryHistory = false;
       let targetEffort;
       if (entry) {
         const closed = entry.rpc.closed;
@@ -687,19 +710,22 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         // a verified, unchanged session that actually received binary input.
         // Tool sessions get the ACP marker; tool-less sessions use hardToRebuild,
         // whose only cause is binary prompt content when no bridge exists.
-        const binaryHistory = entry.resumableTools
+        binaryHistory = entry.resumableTools
           ? entry.session.hasBinaryAttachments?.() === true
           : entry.hardToRebuild === true;
-        if (closed && sameSettings && sameToolOwner && preparedHistory?.length && binaryHistory) {
+        effortOnly = !sameSettings && sameToolOwner &&
+          isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
+        restoring = !sameSettings && settings.effort === undefined;
+        targetEffort = nonempty(settings.effort) ? settings.effort
+          : restoring ? entry.session?.defaultEffort?.() : undefined;
+        const canUpdateEffort = effortOnly && key !== undefined && !entry.bridge && nonempty(targetEffort);
+        if (closed && sameToolOwner && preparedHistory?.length && binaryHistory && (sameSettings || effortOnly)) {
           throw failure('AGY_LOAD_REATTACH_REQUIRED');
         }
         if (!closed || (sameSettings && sameToolOwner)) {
-          const effortOnly = !sameSettings && sameToolOwner &&
-            isDeepStrictEqual({ ...entry.settings, effort: settings.effort }, settings);
-          restoring = !sameSettings && settings.effort === undefined;
-          targetEffort = nonempty(settings.effort) ? settings.effort
-            : restoring ? entry.session?.defaultEffort?.() : undefined;
-          const canUpdateEffort = effortOnly && key !== undefined && !entry.bridge && nonempty(targetEffort);
+          if (preparedHistory?.length && binaryHistory && effortOnly && restoring && !canUpdateEffort) {
+            throw failure('AGY_LOAD_REATTACH_REQUIRED');
+          }
           if ((sameSettings && sameToolOwner) || canUpdateEffort || (effortOnly && restoring)) {
             skip = closed || (restoring && !canUpdateEffort) ? 0 : preparedHistory?.length ?? 0;
             updateEffort = Boolean(skip) && canUpdateEffort;
@@ -735,6 +761,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           if (!restoring || entry.rpc.closed || error?.rpcCode === -32800 ||
               !['AGY_CONFIG_REJECTED', 'AGY_EFFORT_UNAVAILABLE', 'RPC_REJECTED'].includes(error?.code)) throw error;
           if (request && toolContext.get(request.options) !== request.context) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
+          if (preparedHistory?.length && binaryHistory && effortOnly) throw failure('AGY_LOAD_REATTACH_REQUIRED');
           await close(entry);
           entry = undefined;
           entry = await newEntry(key, owner, backend, signal, settings);
@@ -977,7 +1004,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         if (entry.resumableTools) {
           entry.agentRef = new WeakRef(context.agent);
           entry.hostSessionRef = new WeakRef(hostSession);
-          entry.session.rememberTurn?.(prompt, assistantText);
+          entry.session.rememberTurn?.(prompt, assistantText, entry.bridge?.binarySent === true);
         }
       }
       terminal = { type: 'finish', reason };
@@ -1063,6 +1090,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         const detach = stopListener;
         stopListener = undefined;
         try { if (typeof detach === 'function') detach(); } catch { /* the listener is no longer active */ }
+        if (fiberSignal) fiberSignal.removeEventListener('abort', abortFiber);
         disposed = Promise.resolve().then(async () => {
           invalidateCatalog();
           const unused = discardWarm();

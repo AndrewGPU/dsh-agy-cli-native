@@ -60,6 +60,7 @@ test('model catalog probes time out independently and skip only that model', asy
     ['fake-pro', ['careful', 'deep']],
   ]);
   assert.equal(catalog.incomplete, true);
+  assert.deepEqual(catalog.incompleteDiagnostics, { effortProbeTimeouts: 1, unconfirmedModels: 0 });
   const probes = rpc.calls.filter(call => call.method === 'session/set_config_option');
   assert.deepEqual(probes.map(call => call.params.value), ['fake-timeout', 'fake-reject', 'fake-pro']);
   assert.ok(rpc.calls.every(call => call.timeoutMs === undefined));
@@ -72,6 +73,7 @@ test('an unconfirmed successful probe marks only its model incomplete', async ()
   const catalog = await (await openSession(rpc, { cwd: '/tmp' }))
     .discoverCatalog(new AbortController().signal, { probeTimeoutMs: 100 });
   assert.equal(catalog.incomplete, true);
+  assert.deepEqual(catalog.incompleteDiagnostics, { effortProbeTimeouts: 0, unconfirmedModels: 1 });
   assert.equal(catalog.models.find(row => row.id === 'fake-reject').reasoning, undefined);
   assert.deepEqual(catalog.models.find(row => row.id === 'fake-pro').reasoning.efforts.map(e => e.id), ['careful', 'deep']);
 });
@@ -83,6 +85,7 @@ test('RPC refusals and successful probes do not mark the catalog incomplete', as
   const rejected = await (await openSession(rejecting, { cwd: '/tmp' }))
     .discoverCatalog(new AbortController().signal, { probeTimeoutMs: 25 });
   assert.notEqual(rejected.incomplete, true);
+  assert.equal(rejected.incompleteDiagnostics, undefined);
 
   const succeeding = fakeRpc(params => ({ configOptions: configFor(params.value) }));
   const succeeded = await (await openSession(succeeding, { cwd: '/tmp' }))

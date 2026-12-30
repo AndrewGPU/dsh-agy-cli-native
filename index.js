@@ -61,7 +61,7 @@ export function apply(ctx, config = {}) {
         description: 'Refresh the Antigravity CLI model catalog and report local component information.',
         recordInput: false,
         async handler({ signal } = {}) {
-          const { models, agentInfo, acpDeclared, incomplete } = await adapter.refreshCatalogStatus(signal);
+          const { models, agentInfo, acpDeclared, incomplete, incompleteDiagnostics } = await adapter.refreshCatalogStatus(signal);
           signal?.throwIfAborted?.();
           notifyModels();
           const lines = [
@@ -74,7 +74,9 @@ export function apply(ctx, config = {}) {
           const confirmedEfforts = models.filter(model =>
             Array.isArray(model?.reasoning?.efforts) && model.reasoning.efforts.length > 0).length;
           lines.push(`ACP 握手声明：图片输入${stated('image')}，HTTP MCP ${stated('httpMcp')}，会话续接${stated('resume')}，会话加载${stated('load')}；已确认推理档位模型 ${confirmedEfforts} 个。能力声明不等于已连接或已授权。`);
-          if (incomplete === true) lines.push('部分推理档位探测超时或模型未被上游确认，结果可能不完整，可稍后再次执行 /agy-cli-status。');
+          if (incomplete === true) {
+            lines.push(`推理档位探测不完整：${incompleteDiagnostics?.effortProbeTimeouts ?? 0} 个模型探测超时，${incompleteDiagnostics?.unconfirmedModels ?? 0} 个模型的 CLI 回报未确认；可稍后再次执行 /agy-cli-status。`);
+          }
           return { kind: 'success', text: lines.join('\n') };
         },
       };

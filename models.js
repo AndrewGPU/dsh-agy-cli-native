@@ -219,7 +219,8 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
     if (initialReasoning) initial.reasoning = initialReasoning;
     const catalog = { models, acpDeclared: { ...acpDeclared }, ...(agentInfo && { agentInfo }) };
     if (option?.type !== 'select') return catalog;
-    let incomplete = false;
+    let effortProbeTimeouts = 0;
+    let unconfirmedModels = 0;
 
     for (const row of models) {
       signal?.throwIfAborted();
@@ -244,7 +245,7 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
         // Only this probe's own timeout skips the model. A caller abort or a
         // transport failure remains fatal.
         if (probeTimeout.aborted && !signal?.aborted) {
-          incomplete = true;
+          effortProbeTimeouts++;
           continue;
         }
         throw err;
@@ -253,13 +254,15 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
       // The matching RPC response owns this config snapshot. Uncorrelated
       // session/update notifications (including late ones) cannot substitute.
       if (!confirmedOption(reply, option.id, row.id) || configModel(reply)?.id !== option.id) {
-        incomplete = true;
+        unconfirmedModels++;
         continue;
       }
       const metadata = reasoning(reply);
       if (metadata) row.reasoning = metadata;
     }
-    return incomplete ? { ...catalog, incomplete: true } : catalog;
+    return effortProbeTimeouts || unconfirmedModels
+      ? { ...catalog, incomplete: true, incompleteDiagnostics: { effortProbeTimeouts, unconfirmedModels } }
+      : catalog;
   }
 
   let activeModel = configModel(session)?.currentValue ?? session.models?.currentModelId;
@@ -347,12 +350,13 @@ export async function openSession(rpc, { cwd, signal, mcpServers = [] }) {
   let loadSummary;
   let binarySent = false;
 
-  function rememberTurn(prompt, assistantText) {
+  function rememberTurn(prompt, assistantText, toolBinary = false) {
     if (!canResume) return;
     if (!Array.isArray(prompt) || !text(assistantText)) {
       if (loadable) loadSummary = null;
       return;
     }
+    if (toolBinary === true) binarySent = true;
     const next = loadable && loadSummary !== null ? loadAccumulator(loadSummary) : undefined;
     for (const block of prompt) {
       if (block?.type === 'image' || block?.type === 'resource') binarySent = true;
