@@ -36,13 +36,27 @@ export function setImageResizeNotice(notices, block, ref, image) {
   if (notice !== undefined) notices?.set(block, notice);
 }
 
-async function attachmentBlock(block, current, { attachments, capabilities, signal, budget, notices, images, files }) {
+async function attachmentBlock(block, current, {
+  attachments, capabilities, signal, budget, notices, images, files, offloadedText, optionalOffloaded,
+}, role) {
   const { attachment: ref, type } = block;
   if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
     throw new TypeError('Expected a durable DSH attachment reference.');
   }
   const note = reason => attachmentNote(type, ref, reason);
-  if (block.offloaded === true) return note('offloaded by host; bytes not included');
+  if (block.offloaded === true) {
+    if (current && role === 'user' && type === 'image' && typeof offloadedText === 'function') {
+      try {
+        const recovered = offloadedText(block, role);
+        if (typeof recovered === 'string' && recovered.length > 0) {
+          const fallback = note('offloaded by host; bytes not included');
+          optionalOffloaded?.set(fallback, { projected: text(recovered), hint: recovered });
+          return fallback;
+        }
+      } catch { /* Preserve the legacy placeholder when the optional bridge fails. */ }
+    }
+    return note('offloaded by host; bytes not included');
+  }
   if (!current) return note('historical attachment; bytes not replayed');
   const maxBytes = Math.min(ATTACHMENT_LIMIT, budget.remaining);
   if (type === 'image') {
@@ -213,15 +227,38 @@ export function withImageResizeNotices(prompt, notices, remaining = Infinity) {
 }
 
 // Budget the already-rendered ACP blocks, never the caller's DSH message input.
-function budgetPrompt(prompt, hasToolHistory, notices, envelope) {
-  const limit = hasToolHistory ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
-  // Image and embedded-resource bytes have their own limits. Replace only their
-  // base64 payloads while measuring so keys, metadata and JSON syntax are counted.
+function measurePrompt(prompt, envelope) {
   const measured = JSON.stringify(prompt.map(block => block.type === 'image' ? { ...block, data: '' }
     : block.type === 'resource' ? { ...block, resource: { ...block.resource, blob: '' } } : block));
-  const bytes = Buffer.byteLength(measured, 'utf8') + promptEnvelopeBytes(prompt, envelope);
+  return Buffer.byteLength(measured, 'utf8') + promptEnvelopeBytes(prompt, envelope);
+}
+
+function budgetPrompt(prompt, hasToolHistory, notices, optionalOffloaded, envelope, onOffloaded) {
+  const limit = hasToolHistory ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
+  const bytes = measurePrompt(prompt, envelope);
   if (bytes > limit) throw promptTooLarge();
-  return withImageResizeNotices(prompt, notices, limit - bytes);
+  // Reserve exactly the notices the legacy prompt would have included.
+  const reserved = withImageResizeNotices(prompt, notices, limit - bytes);
+  if (!optionalOffloaded?.size) return reserved;
+  let remaining = limit - bytes;
+  if (reserved !== prompt) {
+    let index = 0;
+    for (const block of reserved) {
+      if (block === prompt[index]) index++;
+      else remaining -= 1 + Buffer.byteLength(JSON.stringify(block), 'utf8');
+    }
+  }
+  return reserved.map(block => {
+    const info = optionalOffloaded.get(block);
+    if (!info) return block;
+    const { projected, hint } = info;
+    const cost = Buffer.byteLength(JSON.stringify(projected), 'utf8')
+      - Buffer.byteLength(JSON.stringify(block), 'utf8');
+    if (cost > remaining) return block;
+    remaining -= cost;
+    onOffloaded?.(hint);
+    return projected;
+  });
 }
 
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
@@ -321,7 +358,8 @@ function toolUpdateNames(role, blocks, start) {
 
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, {
-  attachments, capabilities, signal, omitSupersededRuntimeContext = false, outboundBudget = false, unsentFrom, envelope,
+  attachments, capabilities, signal, offloadedText, onOffloaded, omitSupersededRuntimeContext = false,
+  outboundBudget = false, unsentFrom, envelope,
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
@@ -329,8 +367,8 @@ export async function buildPrompt(messages, {
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
   const trailingUpdate = trailingToolUpdateIndex(messages);
-  const options = { attachments, capabilities, signal, budget: { remaining: PROMPT_ATTACHMENT_LIMIT },
-    notices: new Map(), images: new Map(), files: new Map() };
+  const options = { attachments, capabilities, signal, offloadedText, budget: { remaining: PROMPT_ATTACHMENT_LIMIT },
+    notices: new Map(), images: new Map(), files: new Map(), optionalOffloaded: new Map() };
   // Only a validated, still-unsent tail can hold several current real user requests.
   // A positive boundary keeps prior answered history historical during a fallback replay.
   // A trailing developer tool update was already strictly validated by requestUserIndex;
@@ -349,7 +387,7 @@ export async function buildPrompt(messages, {
     for (const [index, block] of messages[current].content.entries()) {
       if (block?.type !== 'image' && block?.type !== 'file') continue;
       signal?.throwIfAborted();
-      prepared.set(index, await attachmentBlock(block, true, options));
+      prepared.set(index, await attachmentBlock(block, true, options, 'user'));
     }
   }
   const prompt = [];
@@ -400,7 +438,7 @@ export async function buildPrompt(messages, {
           break;
         case 'image': case 'file':
           parts.push(index === current && prepared.has(i)
-            ? prepared.get(i) : await attachmentBlock(block, active, options));
+            ? prepared.get(i) : await attachmentBlock(block, active, options, role));
           break;
         case 'tool-call':
           if (role !== 'assistant' || ![block.id, block.name, block.arguments].every(v => typeof v === 'string')) {
@@ -424,15 +462,24 @@ export async function buildPrompt(messages, {
     if (parts.length || label) {
       const prefix = (prompt.length ? '\n\n' : '') + (role === 'assistant' ? '[Past assistant]\n' : label);
       if (prefix) {
-        if (parts[0]?.type === 'text') parts[0] = text(prefix + parts[0].text);
+        if (parts[0]?.type === 'text') {
+          const first = parts[0];
+          parts[0] = text(prefix + first.text);
+          const info = options.optionalOffloaded.get(first);
+          if (info) options.optionalOffloaded.set(parts[0], { ...info, projected: text(prefix + info.projected.text) });
+          options.optionalOffloaded.delete(first);
+        }
         else prompt.push(text(prefix));
       }
       prompt.push(...parts);
     }
   }
-  return outboundBudget
-    ? budgetPrompt(prompt, hasToolHistory, options.notices, envelope)
-    : withImageResizeNotices(prompt, options.notices);
+  if (outboundBudget) return budgetPrompt(prompt, hasToolHistory, options.notices, options.optionalOffloaded, envelope, onOffloaded);
+  return withImageResizeNotices(prompt.map(block => {
+    const info = options.optionalOffloaded.get(block);
+    if (info) onOffloaded?.(info.hint);
+    return info?.projected ?? block;
+  }), options.notices);
 }
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');

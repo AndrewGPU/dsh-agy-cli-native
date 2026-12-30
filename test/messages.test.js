@@ -276,6 +276,34 @@ test('replays projected file handles, tool history and checkpoint text without r
   assert.ok(!replay.includes('image_resize_notice'));
 });
 
+test('uses optional offloaded-image text without changing canonical history', async () => {
+  const offloaded = { ...image, offloaded: true };
+  const official = '[image omitted to fit request image limits; "chart.png". '
+    + 'Normalized copy (read-only): "/workspace/.attachments/chart.png".]';
+  const offloadedText = (block, role) => role === 'user' && block === offloaded ? official : undefined;
+  const prompt = await buildPrompt([user(offloaded)], {
+    attachments: { imageHostPath() { throw new Error('must not be called by messages'); } },
+    offloadedText,
+    capabilities: { image: true },
+  });
+  assert.deepEqual(prompt, [text(official)]);
+  const assistant = { role: 'assistant', content: [text('answer')] };
+  const previous = snapshot([user(offloaded)], 'answer');
+  assert.equal(prefixLength([user(offloaded), assistant, user(text('next'))], previous), 2);
+  assert.equal(prefixLength([user({ ...offloaded, offloaded: false }), assistant, user(text('next'))], previous), 0);
+  const nonUser = await buildPrompt([{ role: 'assistant', content: [offloaded] }], { offloadedText });
+  assert.match(nonUser.at(-1).text, /offloaded by host; bytes not included/);
+  assert.doesNotMatch(nonUser.at(-1).text, /Normalized copy/);
+  const near = [dev(text('x'.repeat(139_000))), user(offloaded)];
+  const fallback = await buildPrompt(near, { outboundBudget: true });
+  const sent = [];
+  const recovered = await buildPrompt(near, {
+    outboundBudget: true, offloadedText: () => 'y'.repeat(2_000), onOffloaded: hint => sent.push(hint),
+  });
+  assert.deepEqual(recovered, fallback, 'optional first-block text must not overflow the legacy budget');
+  assert.deepEqual(sent, [], 'a discarded hint must not be tracked');
+});
+
 test('cold replay coalesces only message prefixes, preserving text and image boundaries', async () => {
   const messages = [
     user(text('u1'), text('u2')),

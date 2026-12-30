@@ -1,4 +1,4 @@
-import { LlmAdapter } from '@deepseek-ai/dsh-llm';
+import * as dshLlm from '@deepseek-ai/dsh-llm';
 import Schema from '@deepseek-ai/schemastery';
 import { createAdapter } from './adapter.js';
 import metadata from './package.json' with { type: 'json' };
@@ -43,14 +43,15 @@ export function apply(ctx, config = {}) {
     catch { /* Advisory notification; do not log another listener's error. */ }
   };
   ctx.effect(() => {
-    const adapter = createAdapter(LlmAdapter, ctx, readOptions);
+    const adapter = createAdapter(dshLlm.LlmAdapter, ctx, readOptions, dshLlm);
     let unregister;
     let commandScope;
     const dispose = async () => {
+      const invoke = async fn => fn();
       await Promise.allSettled([
-        Promise.resolve().then(() => commandScope?.dispose?.()),
-        Promise.resolve().then(() => unregister?.()),
-        Promise.resolve().then(() => adapter.dispose()),
+        invoke(() => adapter.dispose()),
+        invoke(() => unregister?.()),
+        invoke(() => commandScope?.dispose?.()),
       ]);
     };
 

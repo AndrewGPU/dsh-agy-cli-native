@@ -1,4 +1,5 @@
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -16,6 +17,7 @@ const CATALOG_FAILURE_CODES = new Set([
 ]);
 const IDLE_TIMEOUT_MS = 600_000;
 const MAX_PROCESSES = 8;
+const PARKED_REPLAY_TEXT_LIMIT = 120 * 1024;
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
 const MAX_OUTPUT_CHUNKS = 32_768;
 // Preserve small-stream deltas and the first token; batch only a backlog of
@@ -77,6 +79,37 @@ function safeFailure(error, signal) {
 
 const ensureRunning = signal => { if (signal?.aborted) throw failure('ABORTED'); };
 const nonempty = value => typeof value === 'string' && value.length > 0;
+const hintDigest = value => typeof value === 'string' ? createHash('sha256').update(value).digest('hex') : undefined;
+const durableImageId = /^sha256:[0-9a-f]{64}$/i;
+const imageMediaTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+
+function createOffloadedImageText(ctx, dshLlm = {}) {
+  return (block, role) => {
+    if (role !== 'user' || block?.type !== 'image' || block.offloaded !== true) return;
+    const ref = block.attachment;
+    if (!ref || typeof ref !== 'object' || !durableImageId.test(ref.attachmentId ?? '')
+        || !imageMediaTypes.has(ref.mediaType)
+        || !Number.isSafeInteger(ref.bytes) || ref.bytes < 0
+        || !Number.isSafeInteger(ref.width) || ref.width < 1
+        || !Number.isSafeInteger(ref.height) || ref.height < 1) return;
+    const resolveAccess = dshLlm.resolveImageAttachmentAccess;
+    const render = dshLlm.offloadedImageText;
+    if (typeof resolveAccess !== 'function' || typeof render !== 'function') return;
+    let attachments;
+    let fs;
+    try {
+      attachments = ctx?.get?.('attachments');
+      fs = ctx?.get?.('fs');
+      if (!attachments || typeof fs?.processPathFromHostPath !== 'function') return;
+      const access = resolveAccess(attachments, hostPath => fs.processPathFromHostPath(hostPath), ref);
+      if (!access || typeof access.readonlyPath !== 'string' || access.readonlyPath.length === 0) return;
+      const rendered = render(ref, access);
+      return typeof rendered === 'string' && rendered.length > 0 ? rendered : undefined;
+    } catch {
+      return;
+    }
+  };
+}
 
 // Cancel the individual wait without propagating a caller's private abort reason or
 // cancelling an operation (such as model discovery) shared with other callers.
@@ -185,7 +218,7 @@ function finishReason(stop) {
   }
 }
 
-export function createAdapter(LlmAdapter, ctx, configSource = {}) {
+export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
   const entries = new Set();
   const parked = new Map();
   const activeTurns = new Set();
@@ -198,6 +231,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     fiberSignal = fiber?.signal;
   } catch { /* legacy host */ }
   const toolContext = captureToolContext(ctx);
+  const offloadedImageText = createOffloadedImageText(ctx, dshLlm);
   let currentConfig;
   let cache;
   let catalogFailure;
@@ -402,6 +436,19 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const idle = parkedVictim();
       const closing = [...entries].find(entry => entry.closing)?.closing;
       if (!unused && !closing && !idle) throw failure('AGY_POOL_BUSY');
+      // Only a live automatic caller may displace a reusable conversation.
+      // Recheck after every close, since callers can cancel while we wait.
+      if (holder?.waiters && !unused && !closing && idle && !idle.rpc?.closed) {
+        const live = [...holder.waiters].filter(waiter => !waiter.signal?.aborted);
+        if (!live.length) {
+          settleCatalogLoad(holder);
+          throw failure('ABORTED');
+        }
+        if (!live.some(waiter => waiter.mode !== 'refresh')) {
+          if (loading === holder) loading = undefined;
+          throw failure('AGY_POOL_BUSY');
+        }
+      }
       await waitFor(unused ?? closing ?? close(idle), signal);
     }
     checkLive(signal);
@@ -423,13 +470,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   }
 
   function parkedVictim() {
-    let idle, difficult;
+    let text, difficult;
     for (const entry of parked.values()) {
       if (entry.rpc?.closed) return entry;
       if (entry.hardToRebuild) difficult ??= entry;
-      else idle ??= entry;
+      else if (!text || (entry.replayTextBytes ?? 0) < (text.replayTextBytes ?? 0)) text = entry;
     }
-    return idle ?? difficult;
+    return text ?? difficult;
   }
 
   function takeParked(key, backend) {
@@ -493,11 +540,17 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
   function stopCatalogLoad() {
     const stale = loading;
-    loading = undefined;
+    settleCatalogLoad(stale);
     stale?.controller.abort();
     // Mark the slot as closing immediately so a replacement can wait for it
     // even when the pool limit is one.
     if (stale?.entry) closeSoon(stale.entry);
+  }
+
+  function settleCatalogLoad(record) {
+    if (!record || loading !== record) return;
+    loading = undefined;
+    if (catalogFailure === record.previousFailure) catalogFailure = undefined;
   }
 
   function invalidateCatalog() {
@@ -529,15 +582,16 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   async function readCatalog({ backend, catalogTtlMs }, signal, mode) {
     const cachedTtlMs = cache?.catalog?.incomplete === true ? Math.min(30_000, catalogTtlMs) : catalogTtlMs;
     if (mode !== 'refresh' && cache && performance.now() - cache.loadedAt < cachedTtlMs) return cache.catalog;
-    if (!loading) {
+    const waiter = { mode, signal };
+    let record = loading;
+    if (!record) {
       if (mode !== 'refresh' && catalogTtlMs > 0 && catalogFailure) {
         const now = performance.now();
         const ttlMs = mode === 'list' ? catalogFailure.ttlMs : CATALOG_FAILURE_TTL_MS;
         if (now - catalogFailure.at < Math.min(ttlMs, catalogTtlMs)) throw failure(catalogFailure.code);
       }
       const previousFailure = catalogFailure;
-      catalogFailure = undefined;
-      const record = { controller: new AbortController(), waiters: 0 };
+      record = { controller: new AbortController(), waiters: new Set([waiter]), previousFailure };
       loading = record;
       record.promise = discover(backend, record).then(catalog => {
         checkBackend(backend, record.controller.signal);
@@ -559,15 +613,14 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
         }
         throw error;
       }).finally(() => {
-        if (loading === record) loading = undefined;
+        settleCatalogLoad(record);
       });
-    }
-    const record = loading;
-    record.waiters++;
+    } else record.waiters.add(waiter);
     try {
       return await waitFor(record.promise, signal);
     } finally {
-      if (--record.waiters === 0 && loading === record) stopCatalogLoad();
+      record.waiters.delete(waiter);
+      if (record.waiters.size === 0 && loading === record) stopCatalogLoad();
     }
   }
 
@@ -747,6 +800,36 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             resumeTools = Boolean(skip && settings.tools.length);
           }
         }
+        if (skip && entry.imageHints?.size) {
+          // Never reattach a session to a path that is no longer mapped. A
+          // cold replay could silently discard earlier real image blocks.
+          const missing = new Set(entry.imageHints);
+          for (let index = 0; index < skip && missing.size; index++) {
+            const message = messages[index];
+            if (message.role !== 'user' || !Array.isArray(message.content)) continue;
+            for (const block of message.content) {
+              if (block?.type === 'image' && block.offloaded === true) {
+                missing.delete(hintDigest(offloadedImageText(block, 'user')));
+              }
+            }
+          }
+          if (missing.size) {
+            if (binaryHistory) {
+              // No prompt was sent. Park only an unchanged, healthy session
+              // whose caller still owns its authority; recheck it on retirement.
+              if ((sameSettings || (skip && canUpdateEffort && effortOnly)) && sameToolOwner && verifiedOwner && !entry.rpc.closed &&
+                  !entry.closing && !entry.bridge && entry.backend === currentConfig.backend &&
+                  (!entry.resumableTools || ownerContext)) {
+                if (entry.resumableTools) rejectedToolRequest = request ?? { options, context: ownerContext };
+                reusable = true;
+              }
+              throw failure('AGY_LOAD_REATTACH_REQUIRED');
+            }
+            skip = 0;
+            updateEffort = false;
+            resumeTools = false;
+          }
+        }
         if (!skip) {
           await close(entry);
           entry = undefined;
@@ -864,10 +947,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       const toolNotice = entry.bridge ? { type: 'text', text:
         `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` } : undefined;
       const inputSnapshot = key !== undefined ? preparedHistory ?? prepareInput(messages) : undefined;
+      const sentHints = new Set(skip ? entry.imageHints : undefined);
       let prompt;
       try {
         prompt = await waitFor(buildPrompt(messages.slice(skip), {
           attachments: ctx.get?.('attachments'), capabilities, signal: scoped,
+          offloadedText: offloadedImageText,
+          onOffloaded(rendered) { sentHints.add(hintDigest(rendered)); },
           omitSupersededRuntimeContext: key !== undefined, outboundBudget: true,
           unsentFrom: boundaryHistory ? boundaryHistory.length - skip : undefined,
           envelope: { sessionId, prefix: toolNotice },
@@ -1017,10 +1103,22 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
           (!entry.bridge || (settled && typeof entry.session.resume === 'function'))) {
         entry.previous = snapshotPrepared(inputSnapshot, assistantText);
         reusable = Boolean(entry.previous);
+        if (reusable) entry.imageHints = sentHints;
         entry.resumableTools = Boolean(entry.bridge);
         if (reusable && !entry.hardToRebuild) {
           entry.hardToRebuild = entry.bridge?.executed === true ||
             prompt.some(block => block?.type === 'image' || block?.type === 'resource');
+        }
+        if (reusable && !entry.hardToRebuild && assistantText !== undefined) {
+          let bytes = skip > 0 ? entry.replayTextBytes ?? 0 : 0;
+          if (bytes < PARKED_REPLAY_TEXT_LIMIT) {
+            bytes += Buffer.byteLength(assistantText, 'utf8');
+            for (const block of prompt) {
+              if (bytes >= PARKED_REPLAY_TEXT_LIMIT) break;
+              if (block?.type === 'text') bytes += Buffer.byteLength(block.text, 'utf8');
+            }
+          }
+          entry.replayTextBytes = Math.min(bytes, PARKED_REPLAY_TEXT_LIMIT);
         }
         if (entry.resumableTools) {
           entry.agentRef = new WeakRef(context.agent);
@@ -1108,10 +1206,6 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
     stream(options) { return createStream(options); }
     dispose() {
       if (!disposed) {
-        const detach = stopListener;
-        stopListener = undefined;
-        try { if (typeof detach === 'function') detach(); } catch { /* the listener is no longer active */ }
-        if (fiberSignal) fiberSignal.removeEventListener('abort', abortFiber);
         disposed = Promise.resolve().then(async () => {
           invalidateCatalog();
           const unused = discardWarm();
@@ -1121,6 +1215,11 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
             Promise.resolve().then(() => toolContext.dispose()),
           ]);
         });
+        const detach = stopListener;
+        stopListener = undefined;
+        try { if (typeof detach === 'function') detach(); } catch { /* the listener is no longer active */ }
+        if (fiberSignal) fiberSignal.removeEventListener('abort', abortFiber);
+        abortFiber();
       }
       return disposed;
     }

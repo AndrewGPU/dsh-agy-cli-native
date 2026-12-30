@@ -115,7 +115,7 @@ function toolCatalog(tools, declarations) {
   if (!Array.isArray(tools)) return result;
   for (const item of tools) {
     const name = item?.name;
-    if (!string(name) || !/^[A-Za-z0-9_.-]{1,128}$/.test(name) || !declarations.has(name)) continue;
+    if (!string(name) || !/^[A-Za-z0-9_.:/-]{1,128}$/.test(name) || !declarations.has(name)) continue;
     if (seen.has(name)) {
       result.delete(name);
       continue;
@@ -271,6 +271,15 @@ function hasParagraphDescription(text, description) {
     hasMiddleDescription(text, description);
 }
 
+function catalogOverageBytes(tools, wireDelta) {
+  const bytes = jsonBytes([...tools.values()]);
+  return Math.max(0, Math.max(bytes, bytes + wireDelta) - CATALOG_COMPACT_BYTES);
+}
+
+const jsonBytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
+// inputSchema always contains type, so the description property includes a comma.
+const descriptionBytes = value => Buffer.byteLength(',"description":', 'utf8') + jsonBytes(value);
+
 function compactLargeCatalog(tools, wireDelta) {
   const deduped = new Set();
   const paragraphDescriptions = new Map();
@@ -285,16 +294,14 @@ function compactLargeCatalog(tools, wireDelta) {
       delete schema.description;
     }
   }
-  const overBudget = () => {
-    const bytes = Buffer.byteLength(JSON.stringify([...tools.values()]));
-    return Math.max(bytes, bytes + wireDelta) > CATALOG_COMPACT_BYTES;
-  };
-  if (!overBudget()) return;
+  let needed = catalogOverageBytes(tools, wireDelta);
+  if (needed === 0) return;
 
   // Stage 1: shorten tool-level prose only. Parameter descriptions remain
   // intact when this alone brings the original (or prefixed) estimate under
-  // the limit.
+  // the limit. Stop in catalog order as soon as the larger estimate fits.
   for (const tool of tools.values()) {
+    const description = tool.description;
     if (!PTC_TOOLS.has(tool.name) && !KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) {
       tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
     }
@@ -302,13 +309,29 @@ function compactLargeCatalog(tools, wireDelta) {
     if (schemaDescription !== undefined && tool.description !== schemaDescription &&
         !hasParagraphDescription(tool.description, schemaDescription)) {
       tool.inputSchema = { description: schemaDescription, ...tool.inputSchema };
+      needed += descriptionBytes(schemaDescription);
     }
     if (own(tool.inputSchema, 'description') && typeof tool.inputSchema.description === 'string' &&
-        tool.inputSchema.description === tool.description) delete tool.inputSchema.description;
+        tool.inputSchema.description === tool.description) {
+      needed -= descriptionBytes(tool.inputSchema.description);
+      delete tool.inputSchema.description;
+    }
+    // Only these two strings can change. Count their JSON-escaped UTF-8 bytes
+    // without serializing the schema or the entire catalog on every iteration.
+    if (description !== tool.description) needed += jsonBytes(tool.description) - jsonBytes(description);
+    if (needed <= 0) return;
   }
-  if (!overBudget()) return;
   for (const tool of tools.values()) {
-    if (!PTC_TOOLS.has(tool.name)) tool.inputSchema = compactSchema(tool.inputSchema);
+    if (PTC_TOOLS.has(tool.name)) continue;
+    const compacted = compactSchema(tool.inputSchema);
+    if (compacted === tool.inputSchema) continue;
+    const beforeBytes = jsonBytes(tool.inputSchema);
+    const afterBytes = jsonBytes(compacted);
+    const saved = beforeBytes - afterBytes;
+    if (saved <= 0) continue;
+    tool.inputSchema = compacted;
+    needed -= saved;
+    if (needed <= 0) break;
   }
 }
 
@@ -750,8 +773,8 @@ export async function createBridge(ctx, toolContext) {
     let serial = 0;
     for (const tool of tools.values()) {
       let name = tool.name;
-      if (name.length > nameLimit || name.includes('.')) {
-        const base = name.replace(/\./g, '_');
+      if (name.length > nameLimit || /[.:/]/.test(name)) {
+        const base = name.replace(/[.:/]/g, '_');
         // Reserve every host name, even later declarations. The suffix is unique per lease.
         do {
           const suffix = `_${++serial}`;

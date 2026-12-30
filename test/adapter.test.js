@@ -89,6 +89,86 @@ test('discovers models, streams deltas, reuses verified history and isolates for
 
 const fakeCliTest = { skip: process.platform === 'win32' ? 'fixture uses a POSIX shebang' : false, timeout: 10000 };
 
+test('offloaded images require official helpers and a valid host mapping', fakeCliTest, async () => {
+  const ref = { attachmentId: `sha256:${'a'.repeat(64)}`, mediaType: 'image/png', bytes: 3, width: 1, height: 1 };
+  let reads = 0, maps = 0, renders = 0;
+  const ctx = { get(name) {
+    if (name === 'attachments') return { imageHostPath() { reads++; return '/private/host'; } };
+    if (name === 'fs') return { processPathFromHostPath() { maps++; return undefined; } };
+  } };
+  const helpers = {
+    resolveImageAttachmentAccess(store, map, image) {
+      const path = map(store.imageHostPath(image));
+      return path && { readonlyPath: path };
+    },
+    offloadedImageText() { renders++; return 'unexpected'; },
+  };
+  for (const api of [{}, helpers]) {
+    const adapter = createAdapter(class {}, ctx, { binary, idleTimeoutMs: 3000 }, api);
+    try {
+      for (const attachment of [ref, { ...ref, attachmentId: 'invalid', readonlyPath: '/forged' }]) {
+        const events = await collect(adapter.stream({ provider, model: 'fake-fast', messages: [
+          { role: 'user', content: [{ type: 'image', offloaded: true, attachment }, { type: 'text', text: 'test:stats' }] },
+        ] }));
+        assert.equal(events.at(-1).type, 'finish');
+      }
+    } finally { await adapter.dispose(); }
+  }
+  assert.deepEqual([reads, maps, renders], [1, 1, 0]);
+});
+
+test('mixed image sessions retain the batch boundary and reject a stale mapped hint', fakeCliTest, async () => {
+  const ref = { attachmentId: `sha256:${'a'.repeat(64)}`, mediaType: 'image/png', bytes: 3, width: 1, height: 1 };
+  let mapped = true, imageReads = 0;
+  const ctx = { get(name) {
+    if (name === 'attachments') return { imageHostPath: () => '/private/host',
+      async readImageRequest() { imageReads++; return { data: Uint8Array.of(1, 2, 3), mediaType: 'image/png' }; } };
+    if (name === 'fs') return { processPathFromHostPath: () => mapped ? '/workspace/image.png' : undefined };
+  } };
+  const api = { resolveImageAttachmentAccess(store, map) {
+    const readonlyPath = map(store.imageHostPath()); return readonlyPath && { readonlyPath };
+  }, offloadedImageText: (_, access) => `mapped ${access.readonlyPath}` };
+  const adapter = createAdapter(class {}, ctx, { binary, idleTimeoutMs: 3000 }, api);
+  const input = { role: 'user', content: [{ type: 'image', attachment: ref },
+    { type: 'image', attachment: ref, offloaded: true }, { type: 'text', text: 'test:stats' }] };
+  const say = (messages, reasoningEffort) => collect(adapter.stream({ provider, model: 'fake-fast', sessionId: 'mixed', messages, reasoningEffort }));
+  const stats = events => JSON.parse(events.filter(e => e.type === 'text-delta').map(e => e.text).join('').slice(6));
+  const replyText = events => events.filter(e => e.type === 'text-delta').map(e => e.text).join('');
+  try {
+    const events = await say([input]);
+    const answer = events.filter(e => e.type === 'text-delta').map(e => e.text).join('');
+    const shifted = { ...input, content: [{ type: 'reasoning' }, ...input.content] };
+    const history = [shifted, { role: 'assistant', content: [{ type: 'reasoning' }] },
+      message('assistant', answer), user('test:stats next')];
+    assert.equal((await say(history)).at(-1).type, 'finish');
+    assert.equal(imageReads, 1);
+    // A fresh session is needed after the second turn's answer is committed.
+    const again = await say([user('reset')]);
+    assert.equal(again.at(-1).type, 'finish');
+    const initial = await say([input]);
+    const reply = initial.filter(e => e.type === 'text-delta').map(e => e.text).join('');
+    mapped = false;
+    const retry = [input, message('assistant', reply), user('test:stats retry')];
+    await assert.rejects(say(retry), { code: 'AGY_LOAD_REATTACH_REQUIRED' });
+    await assert.rejects(say(retry, 'low'), { code: 'AGY_LOAD_REATTACH_REQUIRED' });
+    const readsBeforeRetry = imageReads;
+    mapped = true;
+    const resumed = await say(retry);
+    assert.equal(stats(resumed).pid, stats(initial).pid);
+    assert.equal(stats(resumed).promptCount, stats(initial).promptCount + 1);
+    assert.equal(stats(resumed).textLength, 'test:stats retry'.length);
+    assert.equal(imageReads, readsBeforeRetry);
+    const textOnly = { role: 'user', content: [{ type: 'image', attachment: ref, offloaded: true },
+      { type: 'text', text: 'test:stats' }] };
+    const textFirst = await say([textOnly]);
+    mapped = false;
+    const newImage = { role: 'user', content: [{ type: 'image', attachment: ref }] };
+    const cold = await say([textOnly, message('assistant', replyText(textFirst)), newImage, user('test:stats next')]);
+    assert.notEqual(stats(cold).pid, stats(textFirst).pid);
+    assert.equal(imageReads, readsBeforeRetry + 1);
+  } finally { await adapter.dispose(); }
+});
+
 // A separate local JSON-RPC peer lets tests drive the response ordering and
 // values without changing the shared transport fixture or invoking real agy.
 async function withPeer(handler, run, ctx = {}, { trace = false, ...config } = {}) {
@@ -312,6 +392,25 @@ test('dense output keeps its first delta, order and block boundaries', fakeCliTe
     assert.equal(prompts[1].pid, prompts[0].pid);
     assert.deepEqual(prompts[1].prompt, [{ type: 'text', text: 'follow' }]);
   }, {}, { trace: true });
+});
+
+test('adapter disposal is idempotent even during listener detachment', async () => {
+  let adapter, reentered, newCall, detached = 0, reads = 0;
+  const ctx = { on(event) { if (event !== 'workspace/session-stop') return;
+    return () => {
+      detached++;
+      reentered = adapter.dispose();
+      newCall = adapter.listModels();
+    };
+  } };
+  adapter = createAdapter(class {}, ctx, () => { reads++; return {}; });
+  const disposal = adapter.dispose();
+  assert.equal(reentered, disposal);
+  assert.equal(detached, 1);
+  await assert.rejects(newCall, { code: 'CLOSED' });
+  await disposal;
+  assert.equal(reads, 0);
+  assert.equal(adapter.dispose(), disposal);
 });
 
 test('fiber disposal blocks same-stack re-entry without breaking legacy hosts', async () => {
@@ -1388,6 +1487,46 @@ test('limits active processes to eight by default and at most, or to a lower con
   }
 });
 
+test('manual catalog refresh preserves a parked conversation when the pool is full', fakeCliTest, async () => {
+  for (const maxProcesses of [1, 2]) {
+    await withPeer(`if (method === 'session/prompt') {
+      chunk('message', String(process.pid)); respond({ stopReason: 'end_turn' });
+    }`, async ({ adapter, stream, transcript }) => {
+      const models = await adapter.listModels();
+      const say = async messages => (await collect(stream('', { messages })))
+        .find(event => event.type === 'text-delta').text;
+      const first = await say([user('first')]);
+      const before = await catalogSpawns(transcript);
+      if (maxProcesses === 1) {
+        await assert.rejects(adapter.refreshCatalogStatus(), { code: 'AGY_POOL_BUSY' });
+        assert.equal(await catalogSpawns(transcript), before);
+        assert.deepEqual(await adapter.listModels(), models);
+        assert.equal(await catalogSpawns(transcript), before);
+      } else {
+        assert.deepEqual((await adapter.refreshCatalogStatus()).models, models);
+        assert.equal(await catalogSpawns(transcript), before + 1);
+      }
+      assert.equal(await say([user('first'), message('assistant', first), user('next')]), first);
+      assert.deepEqual((await transcript()).filter(row => row.method === 'session/prompt').at(-1).prompt,
+        [{ type: 'text', text: 'next' }]);
+    }, {}, { trace: 'spawn', maxProcesses, idleTimeoutMs: 30_000 });
+  }
+});
+
+test('a refused manual refresh does not poison concurrent automatic validation', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', 'ready'); respond({ stopReason: 'end_turn' });
+  }`, async ({ adapter, stream, settings }) => {
+    await adapter.listModels();
+    await collect(stream('first'));
+    settings.catalogTtlMs = 0;
+    const refresh = assert.rejects(adapter.refreshCatalogStatus(), { code: 'AGY_POOL_BUSY' });
+    const prepared = adapter.prepareCall(provider, 'fake-fast');
+    await refresh;
+    assert.equal((await prepared).model.id, 'fake-fast');
+  }, {}, { trace: 'spawn', maxProcesses: 1, idleTimeoutMs: 30_000 });
+});
+
 test('parked CLI eviction preserves binary history across text turns', fakeCliTest, async () => {
   const host = resumeToolHost();
   await withPeer(`if (method === 'initialize') {
@@ -1520,6 +1659,53 @@ test('parked CLI eviction prefers closed sessions for full pools and pool shrink
     const c2 = await reply('again-C', { sessionId: 'session-C', messages: [...history('hello-C', c1), user('again-C')] });
     assert.deepEqual({ a2, c2 }, { a2: a1, c2: c1 });
   }, {}, { maxProcesses: 2 });
+});
+
+test('parked CLI eviction keeps large pure-text history over a short replay', fakeCliTest, async () => {
+  for (const [sessionId, rounds, text] of [['A', 3, 'x'.repeat(46_999)], ['A', 2, '"\\'.repeat(20_000)]]) {
+    await withPeer(`if (method === 'session/prompt') {
+      chunk('message', 'ok');
+      respond({ stopReason: 'end_turn' });
+    }`, async ({ stream, transcript }) => {
+      const say = async (id, messages) => (await collect(stream('', { sessionId: id, messages })))
+        .find(event => event.type === 'text-delta').text;
+      const history = [];
+      for (let index = 0; index < rounds; index++) {
+        const current = user(`${sessionId}-${index} ${text}`);
+        const answer = await say(sessionId, [...history, current]);
+        assert.equal(answer, 'ok');
+        history.push(current, message('assistant', answer));
+      }
+      await say('B', [user('short')]);
+      await say('C', [user('short')]);
+      assert.equal(await say(sessionId, [...history, user('follow')]), 'ok');
+      const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
+      assert.equal(prompts.length, rounds + 3);
+      assert.equal(prompts.at(-1).pid, prompts[0].pid, `${sessionId} history remains parked`);
+      assert.deepEqual(prompts.at(-1).prompt, [{ type: 'text', text: 'follow' }],
+        'the follow-up sends only the incremental prompt');
+    }, {}, { trace: true, maxProcesses: 2 });
+  }
+});
+
+test('parked CLI eviction keeps insertion order for equal replay sizes', fakeCliTest, async () => {
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', 'ok');
+    respond({ stopReason: 'end_turn' });
+  }`, async ({ stream, transcript }) => {
+    const say = async (sessionId, messages) => (await collect(stream('', { sessionId, messages })))
+      .find(event => event.type === 'text-delta').text;
+    const a = user('same-size');
+    const b = user('same-size');
+    await say('A', [a]);
+    await say('B', [b]);
+    const before = (await transcript()).filter(row => row.method === 'session/prompt');
+    await say('C', [user('C')]);
+    await say('B', [b, message('assistant', 'ok'), user('B-follow')]);
+    const afterB = (await transcript()).filter(row => row.method === 'session/prompt');
+    assert.equal(afterB.at(-1).pid, before[1].pid, 'the later equal-sized session remains parked');
+    assert.deepEqual(afterB.at(-1).prompt, [{ type: 'text', text: 'B-follow' }]);
+  }, {}, { trace: true, maxProcesses: 2 });
 });
 
 test('explicit iterator return cancels a pending prompt and releases its session key', fakeCliTest, async () => {

@@ -629,7 +629,7 @@ test('oversize MCP names require the exact alias but execute and revoke by host 
 test('dotted MCP names use unique safe aliases and execute by host name', deadline, async t => {
   const f = await fixture(t);
   const longName = `namespace.${'x'.repeat(52)}`;
-  const names = ['a.b', 'a_b', 'a_b_1', longName];
+  const names = ['a.b', 'a_b', 'a_b_1', longName, 'a:b', 'a/b'];
   f.options.tools = names.map(name => {
     const tool = schema(name);
     f.visible.set(name, tool);
@@ -638,21 +638,25 @@ test('dotted MCP names use unique safe aliases and execute by host name', deadli
   });
   await f.assemble();
   assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
-  const [dotted, safe, safeAlias, longAlias] = await f.list();
-  assert.equal(new Set([dotted, safe, safeAlias, longAlias]).size, 4);
+  const [dotted, safe, safeAlias, longAlias, colon, slash] = await f.list();
+  assert.equal(new Set([dotted, safe, safeAlias, longAlias, colon, slash]).size, 6);
   assert.deepEqual([safe, safeAlias], ['a_b', 'a_b_1'], 'existing real names remain unchanged');
   const wire = name => `mcp_${f.bridge.server.name}_${name}`;
-  assert.ok([dotted, longAlias].every(name => /^[A-Za-z0-9_-]+$/.test(name) && wire(name).length <= 64));
+  assert.ok([dotted, longAlias, colon, slash].every(name => /^[A-Za-z0-9_-]+$/.test(name) && wire(name).length <= 64));
   assert.equal(wire(longAlias).length, 64);
-  f.authorize(dotted);
-  assert.equal((await f.call(safe)).isError, true, 'another alias cannot spend the dotted tool grant');
-  assert.deepEqual(await f.call(dotted), { content: [{ type: 'text', text: 'ok' }] });
+  for (const [alias, original] of [[dotted, 'a.b'], [colon, 'a:b'], [slash, 'a/b']]) {
+    f.authorize(alias);
+    for (const wrong of [safe, ...[dotted, colon, slash].filter(name => name !== alias)])
+      assert.equal((await f.call(wrong)).isError, true, 'another alias cannot spend the grant');
+    assert.deepEqual(await f.call(alias), { content: [{ type: 'text', text: 'ok' }] });
+    assert.equal(f.calls.at(-1).calls[0].name, original);
+  }
   f.authorize(longAlias);
   assert.equal((await f.call(longName)).isError, true);
   assert.deepEqual(await f.call(longAlias), { content: [{ type: 'text', text: 'ok' }] });
-  assert.deepEqual(f.calls.map(input => input.calls[0].name), ['a.b', longName]);
+  assert.deepEqual(f.calls.map(input => input.calls[0].name), ['a.b', 'a:b', 'a/b', longName]);
   f.visible.delete('a.b');
-  assert.deepEqual(await f.list(), [safe, safeAlias, longAlias]);
+  assert.deepEqual(await f.list(), [safe, safeAlias, longAlias, colon, slash]);
   assert.equal(f.observe(f.makeCall({ name: wire(dotted) })), false);
 });
 
@@ -903,6 +907,64 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     }, label);
     assert.equal(f.allowed.description, description, label);
     assert.deepEqual(f.allowed.parameters, original, label);
+  }
+});
+
+test('catalog schema compaction stops at the UTF-8 byte boundary', deadline, async t => {
+  for (const extra of [0, 1]) {
+    const f = await fixture(t);
+    const tools = [f.allowed, f.visible.get('duplicate')];
+    for (const tool of tools) {
+      tool.parameters = { type: 'object', properties: {
+        value: { type: 'string', description: '中文说明\n\\ "引号"；', minLength: 1 },
+      } };
+    }
+    tools[0].parameters.properties.padding = { type: 'string', enum: [''] };
+    const project = () => tools.map(({ name, description, parameters }) => ({
+      name, description, inputSchema: structuredClone(parameters),
+    }));
+    const expected = project();
+    delete expected[0].inputSchema.properties.value.description;
+    const prefixBytes = Buffer.byteLength('mcp_' + f.bridge.server.name + '_');
+    const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const padding = 'x'.repeat(60 * 1024 - bytes(expected) - prefixBytes * tools.length + extra);
+    tools[0].parameters.properties.padding.enum[0] = padding;
+    expected[0].inputSchema.properties.padding.enum[0] = padding;
+    if (extra) delete expected[1].inputSchema.properties.value.description;
+    const originals = structuredClone(tools);
+    await f.assemble();
+    assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+    const listed = (await f.request('tools/list')).tools;
+    assert.deepEqual(listed, expected);
+    assert.deepEqual(tools, originals);
+  }
+});
+
+test('catalog tool prose stops at the UTF-8 boundary after restoring schema prose', deadline, async t => {
+  for (const extra of [0, 1]) {
+    const f = await fixture(t);
+    const tools = [
+      { name: 'first', description: 'Lead. Neutral detail.\n\nSchema detail.',
+        parameters: { type: 'object', description: 'Schema detail.', properties: {} } },
+      { name: 'second', description: 'Inspect fixture. 中文 "引号"\\\\ detail.',
+        parameters: { type: 'object', properties: { value: { type: 'string', minLength: 1, enum: [''] } } } },
+    ];
+    const expected = tools.map(({ name, description, parameters }) => ({ name, description, inputSchema: structuredClone(parameters) }));
+    expected[0].description = 'Lead.';
+    const bytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const prefix = Buffer.byteLength('mcp_' + f.bridge.server.name + '_');
+    const padding = 'x'.repeat(60 * 1024 - bytes(expected) - prefix * tools.length + extra);
+    tools[1].parameters.properties.value.enum[0] = padding;
+    expected[1].inputSchema.properties.value.enum[0] = padding;
+    if (extra) expected[1].description = 'Inspect fixture.';
+    const originals = structuredClone(tools);
+    for (const tool of tools) f.visible.set(tool.name, tool);
+    f.toolStep.declarations.push(...tools);
+    f.options.tools = tools;
+    await f.assemble();
+    assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+    assert.deepEqual((await f.request('tools/list')).tools, expected);
+    assert.deepEqual(tools, originals);
   }
 });
 
