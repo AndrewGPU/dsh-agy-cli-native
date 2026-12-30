@@ -51,6 +51,7 @@ const ERRORS = Object.freeze({
   AGY_EMPTY_RESPONSE: 'Antigravity CLI ended the turn without a visible reply.',
   AGY_UPSTREAM_ERROR: 'Antigravity CLI returned an upstream error notice instead of a reply.',
   AGY_COMPACTION_REFUSED: 'Antigravity CLI refused the compaction request. No summary was produced.',
+  AGY_UNSUPPORTED_IMAGE_OUTPUT: 'Antigravity CLI returned an assistant image that this adapter cannot preserve.',
   AGY_LOAD_REPLAY_MISMATCH: 'Antigravity CLI session replay did not match the committed conversation.',
   AGY_LOAD_REATTACH_REQUIRED: 'Antigravity CLI could not verify the loaded conversation with its earlier image or file attachments. Re-attach the necessary historical attachments and try again.',
   AGY_PROMPT_TOO_LARGE: 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.',
@@ -148,8 +149,8 @@ function isUpstreamErrorNotice(text) {
   const value = text.trim();
   if (!value || value.length > 2048) return false;
   const code = '(?:RESOURCE_EXHAUSTED|RATE_LIMIT_EXCEEDED|QUOTA_EXCEEDED)';
-  const reason = '(?:quota(?:\\s+exceeded)?|rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded|(?:too\\s+)?many\\s+requests|resource[\\s_-]*exhausted|http\\s+429|status\\s+429|429(?:\\s+too\\s+many\\s+requests)?)';
-  const token = `(?:${code}|${reason})`;
+  const reason = '(?:quota(?:\\s+exceeded)?|rate\\s+limit(?:\\s+exceeded)?|rate_limit_exceeded|(?:too\\s+)?many\\s+requests|resource[\\s_-]*exhausted|http\\s+429|status\\s+429|429)';
+  const token = `(?:QUOTA_EXCEEDED|${reason})`;
   const list = `${token}(?:[\\s,;:：()\\[\\]-]+${token})*`;
   const paren = '(?:\\s*\\(\\s*429\\s*\\))?';
   const warning = '(?:⚠\\uFE0F?\\s*)?';
@@ -190,8 +191,12 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   const activeTurns = new Set();
   // Capture the execution signal once while the plugin fiber is active. Older
   // hosts do not expose a fiber, so their adapter behavior remains unchanged.
+  let fiber;
   let fiberSignal;
-  try { fiberSignal = ctx?.fiber?.signal; } catch { /* legacy host */ }
+  try {
+    fiber = ctx?.fiber;
+    fiberSignal = fiber?.signal;
+  } catch { /* legacy host */ }
   const toolContext = captureToolContext(ctx);
   let currentConfig;
   let cache;
@@ -201,8 +206,18 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   let warm; // At most one unbound, uninitialized CLI; never a session or bridge.
   let stopListener;
 
+  function fiberStopped() {
+    try {
+      if (fiber?.isDisposed === true || fiber?.isLive === false) return true;
+    } catch { /* legacy host */ }
+    try {
+      if (fiber?.signal?.aborted === true) return true;
+    } catch { /* legacy host */ }
+    return fiberSignal?.aborted === true;
+  }
+
   function checkLive(signal) {
-    if (fiberSignal?.aborted) throw failure('ABORTED');
+    if (fiberStopped()) throw failure('ABORTED');
     ensureRunning(signal);
     if (disposed) throw failure('CLOSED');
   }
@@ -328,7 +343,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
   }
 
   function startWarm(backend) {
-    if (warm || disposed || fiberSignal?.aborted || backend !== currentConfig.backend || entries.size >= currentConfig.maxProcesses) return;
+    if (warm || disposed || fiberStopped() || backend !== currentConfig.backend || entries.size >= currentConfig.maxProcesses) return;
     const slot = { backend };
     warm = slot;
     // This only spawns a fresh process. No ACP request, bridge, or session exists yet.
@@ -879,6 +894,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
 
       const queue = [];
       const visible = [];
+      let unsupportedImageOutput = false;
       let response;
       let size = 0;
       let chunks = 0;
@@ -905,6 +921,10 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
               contextWindow > 0 && used <= contextWindow) {
             backend.contextWindows.set(settings.model, contextWindow);
           }
+          return;
+        }
+        if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'image') {
+          unsupportedImageOutput = true;
           return;
         }
         const type = update?.sessionUpdate === 'agent_message_chunk' ? 'text' :
@@ -978,17 +998,18 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}) {
       // A refusal is not a usable compaction summary, even when it has text.
       if (compaction && response?.stopReason === 'refusal') throw failure('AGY_COMPACTION_REFUSED');
       const reason = finishReason(response?.stopReason);
+      // A lowered ceiling plus a tool that already ran must not finish as
+      // max-tokens: the host would resend the turn and execute it again.
+      if (lowered && entry.bridge?.executed === true && response?.stopReason === 'max_tokens') {
+        throw failure('AGY_EXECUTED_TURN_TRUNCATED');
+      }
+      if (unsupportedImageOutput) throw failure('AGY_UNSUPPORTED_IMAGE_OUTPUT');
       // Preserve closed blocks and confirmed usage, but never commit an empty turn.
       const assistantText = response?.stopReason === 'end_turn'
         ? (visible.length === 1 ? visible[0] : visible.join('')) : undefined;
       if (assistantText !== undefined) {
         if (!assistantText.trim()) throw failure('AGY_EMPTY_RESPONSE');
         if (isUpstreamErrorNotice(assistantText)) throw failure('AGY_UPSTREAM_ERROR');
-      }
-      // A lowered ceiling plus a tool that already ran must not finish as
-      // max-tokens: the host would resend the turn and execute it again.
-      if (lowered && entry.bridge?.executed === true && response?.stopReason === 'max_tokens') {
-        throw failure('AGY_EXECUTED_TURN_TRUNCATED');
       }
       // MCP HTTP has no ACP turn identifier: never carry a bridge across prompts.
       // A settled tool turn may retain only its ACP session and verified digest.

@@ -197,6 +197,41 @@ test('streams ordered reasoning and text, ignores other sessions, and reports us
   });
 });
 
+test('rejects assistant images without success, replay, or payload leakage', fakeCliTest, async () => {
+  const secret = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB';
+  await withPeer(`if (method === 'session/prompt') {
+    const scenario = params.prompt.at(-1).text;
+    const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+    if (scenario === 'mixed' || scenario === 'cancelled') chunk('message', 'before');
+    update('agent_message_chunk', { content: { type: 'image', mimeType: 'image/png', data: ${JSON.stringify(secret)} } });
+    if (scenario === 'mixed') chunk('message', 'after');
+    respond({ stopReason: scenario === 'cancelled' ? 'cancelled' : 'end_turn', usage });
+  }`, async ({ stream, transcript }) => {
+    const cases = [
+      ['image-only', 'AGY_UNSUPPORTED_IMAGE_OUTPUT'],
+      ['mixed', 'AGY_UNSUPPORTED_IMAGE_OUTPUT'],
+      ['cancelled', 'ABORTED'],
+    ];
+    for (const [scenario, code] of cases) {
+      const events = [];
+      let rejection;
+      const pending = (async () => {
+        for await (const event of stream(scenario)) events.push(event);
+      })().catch(error => { rejection = error; throw error; });
+      await assert.rejects(pending, { code });
+      assert.ok(events.some(event => event.type === 'usage'));
+      assert.ok(!events.some(event => event.type === 'finish' || event.type === 'error'));
+      assert.ok(!JSON.stringify(events).includes(secret));
+      assert.ok(!String(rejection).includes(secret));
+      if (scenario === 'mixed') assert.deepEqual(events.filter(event => event.type === 'text-delta').map(event => event.text), ['before', 'after']);
+      assert.equal(rejection?.message, code === 'ABORTED'
+        ? 'Antigravity CLI request was cancelled.'
+        : 'Antigravity CLI returned an assistant image that this adapter cannot preserve.');
+    }
+    assert.equal((await transcript()).filter(row => row.method === 'session/prompt').length, 3);
+  }, {}, { trace: true });
+});
+
 test('remembers validated usage_update context capacity without emitting billing usage', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     chunk('message', 'ok');
@@ -277,6 +312,32 @@ test('dense output keeps its first delta, order and block boundaries', fakeCliTe
     assert.equal(prompts[1].pid, prompts[0].pid);
     assert.deepEqual(prompts[1].prompt, [{ type: 'text', text: 'follow' }]);
   }, {}, { trace: true });
+});
+
+test('fiber disposal blocks same-stack re-entry without breaking legacy hosts', async () => {
+  for (const stopped of [{ signal: AbortSignal.abort() }, { isDisposed: true, isLive: true }]) {
+    let reads = 0;
+    const fiber = { signal: new AbortController().signal };
+    const adapter = createAdapter(class {}, { fiber }, () => {
+      reads++;
+      return { binary: '' };
+    });
+    Object.assign(fiber, stopped);
+    await assert.rejects(adapter.listModels(), { code: 'ABORTED' });
+    assert.equal(reads, 0, 'a disposed fiber must not read config or start work');
+    await adapter.dispose();
+  }
+
+  for (const ctx of [{}, { get fiber() { throw new Error('legacy host getter'); } }]) {
+    let legacyReads = 0;
+    const legacy = createAdapter(class {}, ctx, () => {
+      legacyReads++;
+      return { binary: '' };
+    });
+    await assert.rejects(legacy.listModels(), { code: 'AGY_INVALID_REQUEST' });
+    assert.equal(legacyReads, 1, 'legacy hosts must retain normal config lookup');
+    await legacy.dispose();
+  }
 });
 
 test('fiber signal aborts in-flight prompts and blocks new requests before dispose', fakeCliTest, async () => {
@@ -2295,6 +2356,7 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
     attemptmismatch: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Token expired.',
     attemptSequenceProse: `${quotaAttempt}\r\n\r\n${authAttempt}\nThen I retried and finished.`,
     attemptSequenceUnknown: `${quotaAttempt}\r\n\r\n⚠ API error (attempt 2): RESOURCE_EXHAUSTED (code 500): backend overloaded`,
+    quotaRepeatProse: 'API error: QUOTA_EXCEEDED QUOTA_EXCEEDED. Then I completed the task normally.',
     usagePlain: '5-hour usage limit reached.',
     usageProse: '⚠ 5-hour usage limit reached. I switched providers and finished the task.',
     usageMultiline: '⚠ Out of AI credits\n\nThen I used local data.',
@@ -2315,6 +2377,7 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
     usageLimit: ['⚠️ 5-hour usage limit reached. Resets in 2h10m.'],
     usageSplit: ['⚠ 5-hour third-party ', 'usage limit reached. Resets in 2h10m.'],
     streamSplit: ['⚠️ The stream was ', 'interrupted. Please continue the task you were working on.'],
+    duplicateCodes: ['API error: resource__exhausted RATE_LIMIT_EXCEEDED QUOTA_EXCEEDED 429 Too Many Requests'],
   };
   await withPeer(`
     const replies = ${JSON.stringify(replies)};

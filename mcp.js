@@ -285,21 +285,30 @@ function compactLargeCatalog(tools, wireDelta) {
       delete schema.description;
     }
   }
-  const bytes = Buffer.byteLength(JSON.stringify([...tools.values()]));
-  const compact = Math.max(bytes, bytes + wireDelta) > CATALOG_COMPACT_BYTES;
+  const overBudget = () => {
+    const bytes = Buffer.byteLength(JSON.stringify([...tools.values()]));
+    return Math.max(bytes, bytes + wireDelta) > CATALOG_COMPACT_BYTES;
+  };
+  if (!overBudget()) return;
+
+  // Stage 1: shorten tool-level prose only. Parameter descriptions remain
+  // intact when this alone brings the original (or prefixed) estimate under
+  // the limit.
   for (const tool of tools.values()) {
-    // A deduped tool must keep its sole, complete top-level description.
-    if (compact && !PTC_TOOLS.has(tool.name)) {
-      if (!KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
-      tool.inputSchema = compactSchema(tool.inputSchema);
+    if (!PTC_TOOLS.has(tool.name) && !KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) {
+      tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
     }
     const schemaDescription = paragraphDescriptions.get(tool);
-    if (compact && schemaDescription !== undefined && tool.description !== schemaDescription &&
+    if (schemaDescription !== undefined && tool.description !== schemaDescription &&
         !hasParagraphDescription(tool.description, schemaDescription)) {
       tool.inputSchema = { description: schemaDescription, ...tool.inputSchema };
     }
-    if (compact && own(tool.inputSchema, 'description') && typeof tool.inputSchema.description === 'string' &&
+    if (own(tool.inputSchema, 'description') && typeof tool.inputSchema.description === 'string' &&
         tool.inputSchema.description === tool.description) delete tool.inputSchema.description;
+  }
+  if (!overBudget()) return;
+  for (const tool of tools.values()) {
+    if (!PTC_TOOLS.has(tool.name)) tool.inputSchema = compactSchema(tool.inputSchema);
   }
 }
 

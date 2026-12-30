@@ -877,14 +877,14 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     ['complete repeated paragraph dedupes before threshold', `${repeatedLead}\n\nNever expose secrets.`, repeatedLead, true],
     ['duplicated under budget', `Lead. ${'detail. '.repeat(4096)}Never expose secrets.`, undefined, true],
     ['duplicated over budget', large, undefined, true, true],
-    ['leading paragraph over budget', large, 'Lead.', true, true, safety],
-    ['only complete leading paragraph remains after compression', compactedLead, 'Read files.', true, true, 'Read files.'],
-    ['leading paragraph restored after compression', lostLead, 'Read files. Extra context.', false, true, 'Read files.'],
-    ['trailing paragraph restored after compression', `${'detail. '.repeat(8192)}\n\nTail context.`, 'Tail context.', false, true, 'detail.'],
+    ['leading paragraph over budget', large, 'Lead.', true, false, safety],
+    ['only complete leading paragraph remains after compression', compactedLead, 'Read files.', true, false, 'Read files.'],
+    ['leading paragraph restored after compression', lostLead, 'Read files. Extra context.', false, false, 'Read files.'],
+    ['trailing paragraph restored after compression', `${'detail. '.repeat(8192)}\n\nTail context.`, 'Tail context.', false, false, 'detail.'],
     ['middle paragraph dedupes before threshold', `Intro.\n\n${'middle. '.repeat(4500)}\n\nTail.`, 'middle. '.repeat(4500), true],
     ['middle paragraph restored after compression', `Intro.\n\n${'middle. '.repeat(8192)}\n\nTail.`, 'middle. '.repeat(8192), false, true, 'Intro.'],
-    ['single-line description becomes exact after compression', `Read files. ${'detail. '.repeat(8192)}`, 'Read files.', true, true, 'Read files.'],
-    ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, true, safety],
+    ['single-line description becomes exact after compression', `Read files. ${'detail. '.repeat(8192)}`, 'Read files.', true, false, 'Read files.'],
+    ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, false, safety],
   ];
   for (const [label, description, schemaDescription, dropSchema = false, compact = false, expectedDescription = description] of cases) {
     f.allowed.description = description;
@@ -953,7 +953,7 @@ test('catalog guard counts ACP wire-name delta at the 60 KiB boundary', deadline
   const limit = 60 * 1024;
   for (const [name, target] of [['short_tool', limit - 4], ['l'.repeat(100), limit + 4]]) {
     const tool = { name, description: 'Read fixture. Never expose secrets.',
-      parameters: { type: 'object', properties: { n: { type: 'integer' } } } };
+      parameters: { type: 'object', properties: { n: { type: 'integer', description: 'Ordinary parameter guidance.' } } } };
     const bytes = () => Buffer.byteLength(JSON.stringify({
       name, description: tool.description, inputSchema: tool.parameters,
     }));
