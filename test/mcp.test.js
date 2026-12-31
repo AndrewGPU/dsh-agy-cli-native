@@ -940,6 +940,32 @@ test('catalog schema compaction stops at the UTF-8 byte boundary', deadline, asy
   }
 });
 
+test('catalog schema stops within a tool, including description-only objects', deadline, async t => {
+  for (const extra of [0, 1]) {
+    const f = await fixture(t);
+    const tool = f.allowed;
+    tool.parameters = { type: 'object', properties: {
+      first: { description: '中文\n"\\', unused: undefined },
+      second: { type: 'string', description: 'second' },
+      third: { description: 'third' },
+      padding: { enum: [''] },
+    } };
+    const expected = [{ name: tool.name, description: tool.description, inputSchema: structuredClone(tool.parameters) }];
+    expected[0].inputSchema.properties.first = {};
+    const bytes = value => Buffer.byteLength(JSON.stringify(value));
+    const prefix = Buffer.byteLength('mcp_' + f.bridge.server.name + '_');
+    const padding = 'x'.repeat(60 * 1024 - bytes(expected) - prefix + extra);
+    tool.parameters.properties.padding.enum[0] = padding;
+    expected[0].inputSchema.properties.padding.enum[0] = padding;
+    if (extra) delete expected[0].inputSchema.properties.second.description;
+    const original = structuredClone(tool);
+    await f.assemble();
+    assert.equal(f.bridge.bind({ ...f.options, tools: [tool] }, 'acp-a'), true);
+    assert.deepEqual((await f.request('tools/list')).tools, expected);
+    assert.deepEqual(tool, original);
+  }
+});
+
 test('catalog tool prose stops at the UTF-8 boundary after restoring schema prose', deadline, async t => {
   for (const extra of [0, 1]) {
     const f = await fixture(t);

@@ -203,19 +203,22 @@ function compactDescription(text, usageRule) {
   return joined.length < text.length ? joined : text;
 }
 
-function compactSchema(schema, depth = 0) {
-  if (!record(schema)) return schema;
+function compactSchema(schema, budget, depth = 0) {
+  if (!record(schema) || budget.needed <= 0) return schema;
   let next = schema;
   if (depth > 0 && own(schema, 'description') && typeof schema.description === 'string' && !SAFETY_TEXT.test(schema.description)) {
     const { description: _dropped, ...rest } = schema;
+    // JSON omits undefined properties, so a description-only object has no comma.
+    budget.needed -= descriptionBytes(_dropped) - (Object.values(rest).some(value => value !== undefined) ? 0 : 1);
     next = rest;
   }
-  if (depth >= MAX_SCHEMA_DEPTH) return next;
+  if (depth >= MAX_SCHEMA_DEPTH || budget.needed <= 0) return next;
   if (own(schema, 'properties') && record(schema.properties)) {
     let nextProperties;
     for (const [name, child] of Object.entries(schema.properties)) {
+      if (budget.needed <= 0) break;
       if (!record(child) || KEEP_PARAM_NAME.test(name)) continue;
-      const nextChild = compactSchema(child, depth + 1);
+      const nextChild = compactSchema(child, budget, depth + 1);
       if (nextChild === child) continue;
       nextProperties ??= { ...schema.properties };
       Object.defineProperty(nextProperties, name, { value: nextChild, enumerable: true, writable: true, configurable: true });
@@ -226,7 +229,7 @@ function compactSchema(schema, depth = 0) {
     }
   }
   if (own(schema, 'items') && record(schema.items)) {
-    const nextItems = compactSchema(schema.items, depth + 1);
+    const nextItems = compactSchema(schema.items, budget, depth + 1);
     if (nextItems !== schema.items) {
       if (next === schema) next = { ...schema };
       next.items = nextItems;
@@ -277,7 +280,7 @@ function catalogOverageBytes(tools, wireDelta) {
 }
 
 const jsonBytes = value => Buffer.byteLength(JSON.stringify(value), 'utf8');
-// inputSchema always contains type, so the description property includes a comma.
+// Count a description property including its comma; callers handle the sole-property case.
 const descriptionBytes = value => Buffer.byteLength(',"description":', 'utf8') + jsonBytes(value);
 
 function compactLargeCatalog(tools, wireDelta) {
@@ -321,17 +324,11 @@ function compactLargeCatalog(tools, wireDelta) {
     if (description !== tool.description) needed += jsonBytes(tool.description) - jsonBytes(description);
     if (needed <= 0) return;
   }
+  const budget = { needed };
   for (const tool of tools.values()) {
     if (PTC_TOOLS.has(tool.name)) continue;
-    const compacted = compactSchema(tool.inputSchema);
-    if (compacted === tool.inputSchema) continue;
-    const beforeBytes = jsonBytes(tool.inputSchema);
-    const afterBytes = jsonBytes(compacted);
-    const saved = beforeBytes - afterBytes;
-    if (saved <= 0) continue;
-    tool.inputSchema = compacted;
-    needed -= saved;
-    if (needed <= 0) break;
+    tool.inputSchema = compactSchema(tool.inputSchema, budget);
+    if (budget.needed <= 0) break;
   }
 }
 

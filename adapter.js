@@ -206,6 +206,7 @@ function isUpstreamErrorNotice(text) {
     || new RegExp(`^${warning}Verification Required\\.?$`).test(value)
     || new RegExp(`^${warning}Individual quota reached\\. Please upgrade your subscription[^\\r\\n]{0,200}$`).test(value)
     || /^⚠\uFE0F? 5-hour (?:third-party )?usage limit reached\. Resets in (?:\d{1,2}h(?:\d{1,2}m)?|\d{1,3}m)\.$/.test(value)
+    || /^⚠\uFE0F? This feature is not available in your location\.$/.test(value)
     || interruptedNotice.test(value);
 }
 
@@ -957,6 +958,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
         `Only use tools from MCP server ${entry.bridge.server.name} this turn. Do not use built-in tools. Report missing tools; never substitute.\n\n` } : undefined;
       const inputSnapshot = key !== undefined ? preparedHistory ?? prepareInput(messages) : undefined;
       const sentHints = new Set(skip ? entry.imageHints : undefined);
+      let runtimeParts;
       let prompt;
       try {
         prompt = await waitFor(buildPrompt(messages.slice(skip), {
@@ -964,6 +966,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
           offloadedText: offloadedImageText,
           onOffloaded(rendered) { sentHints.add(hintDigest(rendered)); },
           omitSupersededRuntimeContext: key !== undefined, outboundBudget: true,
+          onRuntimeContext(parts) { runtimeParts = new Set(parts); },
           unsentFrom: boundaryHistory ? boundaryHistory.length - skip : undefined,
           envelope: { sessionId, prefix: toolNotice },
         }), scoped);
@@ -1119,15 +1122,18 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
             prompt.some(block => block?.type === 'image' || block?.type === 'resource');
         }
         if (reusable && !entry.hardToRebuild && assistantText !== undefined) {
-          let bytes = skip > 0 ? entry.replayTextBytes ?? 0 : 0;
-          if (bytes < PARKED_REPLAY_TEXT_LIMIT) {
-            bytes = addReplayTextBytes(bytes, assistantText);
-            for (const block of prompt) {
-              if (bytes >= PARKED_REPLAY_TEXT_LIMIT) break;
-              if (block?.type === 'text') bytes = addReplayTextBytes(bytes, block.text);
-            }
+          let body = skip > 0 ? entry.replayBodyBytes ?? 0 : 0;
+          let runtime = skip > 0 && !runtimeParts ? entry.replayRuntimeBytes ?? 0 : 0;
+          body = addReplayTextBytes(body, assistantText);
+          for (const block of prompt) {
+            if (body >= PARKED_REPLAY_TEXT_LIMIT) break;
+            if (block?.type !== 'text') continue;
+            if (runtimeParts?.has(block)) runtime = addReplayTextBytes(runtime, block.text);
+            else body = addReplayTextBytes(body, block.text);
           }
-          entry.replayTextBytes = bytes;
+          entry.replayBodyBytes = body;
+          entry.replayRuntimeBytes = runtime;
+          entry.replayTextBytes = Math.min(PARKED_REPLAY_TEXT_LIMIT, body + runtime);
         }
         if (entry.resumableTools) {
           entry.agentRef = new WeakRef(context.agent);

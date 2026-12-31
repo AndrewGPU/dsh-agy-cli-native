@@ -1700,6 +1700,35 @@ test('parked CLI eviction ranks plain and escaped text histories', fakeCliTest, 
   }
 });
 
+test('parked CLI eviction counts only the latest runtime snapshot', fakeCliTest, async () => {
+  const runtime = text => ({ role: 'user', source: { kind: 'runtime-context', form: 'snapshot' },
+    content: [{ type: 'text', text }] });
+  await withPeer(`if (method === 'session/prompt') {
+    chunk('message', 'ok'); respond({ stopReason: 'end_turn' });
+  }`, async ({ stream, transcript }) => {
+    const say = async (sessionId, messages) => { await collect(stream('', { sessionId, messages })); };
+    const a = [user('a'), runtime('a'.repeat(1000))];
+    await say('A', a);
+    a.push(message('assistant', 'ok'), user('a2'));
+    await say('A', a);
+    const b = [user('b'.repeat(500)), runtime('old-b'.repeat(400))];
+    await say('B', b);
+    b.push(message('assistant', 'ok'), user('b2'), runtime('new-b'));
+    await say('B', b);
+    await say('C', [user('c')]);
+    await say('A', [...a, message('assistant', 'ok'), user('a3')]);
+    await say('B', [...b, message('assistant', 'ok'), user('b3')]);
+    const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
+    assert.equal(prompts[5].pid, prompts[0].pid, 'A remains parked');
+    assert.notEqual(prompts[6].pid, prompts[2].pid, 'B cold-rebuilds');
+    const replay = prompts[6].prompt.map(block => block.text ?? '').join('');
+    assert.match(replay, /new-b/);
+    assert.doesNotMatch(replay, /old-b/);
+    assert.match(replay, /b2/);
+    assert.match(replay, /b{500}/);
+  }, {}, { trace: true, maxProcesses: 2 });
+});
+
 test('parked CLI eviction keeps insertion order for equal replay sizes', fakeCliTest, async () => {
   await withPeer(`if (method === 'session/prompt') {
     chunk('message', 'ok');
@@ -2548,6 +2577,11 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
   const quotaAttempt = '⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).';
   const authAttempt = '⚠️ API error (attempt 2): UNAUTHENTICATED (code 401): Token expired.';
   const replies = {
+    locationPlain: 'This feature is not available in your location.',
+    locationProse: '⚠ This feature is not available in your location.\nI completed the task.',
+    locationQuote: '"⚠ This feature is not available in your location."',
+    locationCase: '⚠ This feature is not available in your Location.',
+    locationNoPeriod: '⚠ This feature is not available in your location',
     attemptprose: '⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.\nThen I finished the task.',
     attemptplain: 'API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted.',
     attemptsame: '⚠️ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Resource has been exhausted. I switched to local data and verified all 12 rows.',
@@ -2566,6 +2600,7 @@ test('rejects a whole upstream error notice on end_turn but keeps normal replies
     streamPlain: 'The stream was interrupted. Please continue the task you were working on.',
   };
   const notices = {
+    locationSplit: ['\n⚠️ This feature is not available ', 'in your location.\n'],
     attempt: ['⚠️ API error (attempt 3): ', 'RESOURCE_EXHAUSTED (code 429): Resource has been exhausted...'],
     attemptSequence: [`${quotaAttempt}\r\n\r\n`, authAttempt],
     attemptSequenceInterrupted: [`${quotaAttempt}\r\n\r\n`, `${authAttempt}\n\n⚠️ The stream was `,

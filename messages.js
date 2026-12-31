@@ -359,7 +359,7 @@ function toolUpdateNames(role, blocks, start) {
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, {
   attachments, capabilities, signal, offloadedText, onOffloaded, omitSupersededRuntimeContext = false,
-  outboundBudget = false, unsentFrom, envelope,
+  outboundBudget = false, unsentFrom, envelope, onRuntimeContext,
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
@@ -471,6 +471,7 @@ export async function buildPrompt(messages, {
         }
         else prompt.push(text(prefix));
       }
+      if (index === latestRuntimeContext) onRuntimeContext?.(parts);
       prompt.push(...parts);
     }
   }
