@@ -507,7 +507,7 @@ function ptcModeContent(message, mode) {
   return message.content;
 }
 
-async function modelContent(result, ctx, signal, goalTag, toolName) {
+async function modelContent(result, ctx, signal, goalTag, toolName, requestId) {
   // This is the authoritative ToolExecutionResult, not ToolResultMessage
   // (the latter has an optional error flag in history).
   if (typeof result?.isError !== 'boolean' || !Array.isArray(result.content)) return failure();
@@ -652,11 +652,42 @@ async function modelContent(result, ctx, signal, goalTag, toolName) {
     if (ptc) await append(ptc, true);
   }
   remaining += resizeReserve;
-  // Optional notices are settled only from space left after all original
-  // tool content and notices; they never displace or fail those items.
-  return failed
-    ? { isError: true, content }
-    : { content: withImageResizeNotices(content, resizeNotices, remaining) };
+  // Settle hooks last: they must not displace existing output or image hints.
+  const projected = failed ? content : withImageResizeNotices(content, resizeNotices, remaining);
+  let chargedEnvelope = false;
+  for (const notice of notices) {
+    if (!record(notice) || notice.role !== 'user' || !record(notice.source) || notice.source.form !== undefined ||
+        (notice.source.kind !== 'hooks-codex' && notice.source.kind !== 'hooks-claude-code') ||
+        !Array.isArray(notice.content) || !notice.content.length) continue;
+    if (!chargedEnvelope) {
+      const emptyResult = failed ? { isError: true, content: [] } : { content: [] };
+      const envelopeBytes = jsonBytes({ jsonrpc: '2.0', id: requestId, result: emptyResult });
+      // Each content block already charges a comma, including the first one.
+      remaining -= Math.max(0, envelopeBytes - 1 - 1024);
+      if (projected !== content) {
+        let index = 0;
+        for (const item of projected) {
+          if (item === content[index]) index++;
+          else remaining -= Buffer.byteLength(JSON.stringify(item)) + 1;
+        }
+      }
+      chargedEnvelope = true;
+    }
+    const parts = [];
+    let cost = 0;
+    for (const part of notice.content) {
+      if (!record(part) || part.type !== 'text' || !string(part.text) ||
+          part.text.length > remaining - cost) { cost = Infinity; break; }
+      const item = { type: 'text', text: part.text };
+      cost += Buffer.byteLength(JSON.stringify(item)) + 1;
+      if (cost > remaining) break;
+      parts.push(item);
+    }
+    if (cost > remaining) continue;
+    remaining -= cost;
+    for (const part of parts) projected.push(part);
+  }
+  return failed ? { isError: true, content: projected } : { content: projected };
 }
 
 function abortsFor(req, res) {
@@ -1009,7 +1040,7 @@ export async function createBridge(ctx, toolContext) {
         args.action === 'complete' ? 'goal_complete' :
         args.action === 'blocked' ? 'goal_blocked' : undefined;
       const result = await modelContent(batch?.results?.find(item => item.callId === id)?.result,
-        ctx, signal, goalTag, tool.name);
+        ctx, signal, goalTag, tool.name, requestId);
       return { result: active() ? result : failure('The host request ended.') };
     } finally {
       if (typeof release === 'function') release();

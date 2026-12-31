@@ -1661,10 +1661,18 @@ test('parked CLI eviction prefers closed sessions for full pools and pool shrink
   }, {}, { maxProcesses: 2 });
 });
 
-test('parked CLI eviction keeps large pure-text history over a short replay', fakeCliTest, async () => {
-  for (const [sessionId, rounds, text] of [['A', 3, 'x'.repeat(46_999)], ['A', 2, '"\\'.repeat(20_000)]]) {
+test('parked CLI eviction ranks plain and escaped text histories', fakeCliTest, async () => {
+  const escaped = String.fromCharCode(34, 92).repeat(20_000);
+  for (const [rounds, text, escapedReply, bSize] of [
+    [3, 'x'.repeat(46_999), false, 1],
+    [2, escaped, false, 90_000],
+    [2, 'u', true, 90_000],
+    [3, 'x'.repeat(47_000), false, 125_000],
+  ]) {
+    const sessionId = 'A';
     await withPeer(`if (method === 'session/prompt') {
-      chunk('message', 'ok');
+      chunk('message', params.prompt[0].text.startsWith('A-') && ${escapedReply}
+        ? String.fromCharCode(34, 92).repeat(20_000) : 'ok');
       respond({ stopReason: 'end_turn' });
     }`, async ({ stream, transcript }) => {
       const say = async (id, messages) => (await collect(stream('', { sessionId: id, messages })))
@@ -1673,17 +1681,21 @@ test('parked CLI eviction keeps large pure-text history over a short replay', fa
       for (let index = 0; index < rounds; index++) {
         const current = user(`${sessionId}-${index} ${text}`);
         const answer = await say(sessionId, [...history, current]);
-        assert.equal(answer, 'ok');
+        assert.equal(answer, escapedReply ? escaped : 'ok');
         history.push(current, message('assistant', answer));
       }
-      await say('B', [user('short')]);
+      const b = user(bSize === 1 ? 'short' : 'b'.repeat(bSize));
+      const replyB = await say('B', [b]);
       await say('C', [user('short')]);
       assert.equal(await say(sessionId, [...history, user('follow')]), 'ok');
+      await say('B', [b, message('assistant', replyB), user('B-follow')]);
       const prompts = (await transcript()).filter(row => row.method === 'session/prompt');
-      assert.equal(prompts.length, rounds + 3);
-      assert.equal(prompts.at(-1).pid, prompts[0].pid, `${sessionId} history remains parked`);
-      assert.deepEqual(prompts.at(-1).prompt, [{ type: 'text', text: 'follow' }],
+      assert.equal(prompts.length, rounds + 4);
+      assert.equal(prompts.at(-2).pid, prompts[0].pid, `${sessionId} history remains parked`);
+      assert.deepEqual(prompts.at(-2).prompt, [{ type: 'text', text: 'follow' }],
         'the follow-up sends only the incremental prompt');
+      assert.notEqual(prompts.at(-1).pid, prompts[rounds].pid, 'B cold-replays after eviction');
+      assert.ok(prompts.at(-1).prompt[0].text.startsWith('[Past user]'));
     }, {}, { trace: true, maxProcesses: 2 });
   }
 });
@@ -1695,8 +1707,8 @@ test('parked CLI eviction keeps insertion order for equal replay sizes', fakeCli
   }`, async ({ stream, transcript }) => {
     const say = async (sessionId, messages) => (await collect(stream('', { sessionId, messages })))
       .find(event => event.type === 'text-delta').text;
-    const a = user('same-size');
-    const b = user('same-size');
+    const a = user('中文');
+    const b = user('"""');
     await say('A', [a]);
     await say('B', [b]);
     const before = (await transcript()).filter(row => row.method === 'session/prompt');

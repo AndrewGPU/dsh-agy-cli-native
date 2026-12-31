@@ -185,7 +185,7 @@ function normalizeAssistantContent(role, content) {
 }
 
 // Compatibility margin, not an official token limit.
-const PROMPT_PLAIN_LIMIT = 140_000;
+export const PROMPT_PLAIN_LIMIT = 140_000;
 const PROMPT_TOOL_LIMIT = 120 * 1024;
 const PROMPT_ENVELOPE_BYTES = 512;
 const PROMPT_TOO_LARGE_MESSAGE = 'Antigravity CLI prompt exceeds the outbound byte limit; shorten the latest user message or remove context.';

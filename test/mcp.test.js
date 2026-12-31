@@ -1069,6 +1069,57 @@ test('MCP appends only matched-result repeat notices, once, preserving errors an
   assert.deepEqual(await f.call(), { content: [{ type: 'text', text: 'tool output' }] });
 });
 
+test('MCP projects only complete matched hook messages after existing output', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const text = text => ({ type: 'text', text });
+  const hook = (kind, content, extra = {}) => ({ role: 'user', source: { kind }, content, ...extra });
+  const contexts = [
+    hook('hooks-codex', [{ ...text('one'), extra: true }, text('\n'), text('two')]),
+    hook('hooks-claude-code', [text('three')]),
+    hook('hooks-codex', [text('wrong role')], { role: 'assistant' }),
+    hook('hooks-codex', [text('wrong form')], { source: { kind: 'hooks-codex', form: 'notice' } }),
+    hook('hooks-other', [text('wrong kind')]),
+    hook('hooks-codex', [text('mixed'), { type: 'image' }]),
+    hook('hooks-codex', [text('partial'), text('')]),
+    hook('hooks-codex', [text('\u0000'.repeat(1_500_000))]),
+  ];
+  let isError = false;
+  f.tools.execute = async ({ calls }) => ({ results: [
+    { callId: 'other', result: { isError: false, content: [], additionalContexts: [hook('hooks-codex', [text('other')])] } },
+    { callId: calls[0].id, result: { isError, content: [text('output')], additionalContexts: contexts } },
+  ], additionalContexts: [hook('hooks-codex', [text('batch')])] });
+  for (isError of [false, true]) {
+    f.authorize();
+    assert.deepEqual(await f.call(), { ...isError ? { isError: true } : {},
+      content: [text('output'), text('one'), text('\n'), text('two'), text('three')] });
+  }
+});
+
+test('MCP preserves primary output when a long RPC id leaves no room for a hook', deadline, async t => {
+  const f = await fixture(t);
+  await f.assemble();
+  assert.equal(f.bridge.bind(f.options, 'acp-a'), true);
+  const text = text => ({ type: 'text', text });
+  const output = 'x'.repeat(8_386_000);
+  const id = 'i'.repeat(2048);
+  let isError = false;
+  f.tools.execute = async ({ calls }) => ({ results: [{ callId: calls[0].id, result: {
+    isError, content: [text(output)], additionalContexts: [{ role: 'user', source: { kind: 'hooks-codex' },
+      content: [text('h'.repeat(1000))] }],
+  } }] });
+  for (isError of [false, true]) {
+    f.authorize();
+    const response = await f.post({ id, method: 'tools/call', params: { name: 'allowed', arguments: { n: 1 } } });
+    const reply = await response.json();
+    assert.equal(reply.id, id);
+    assert.equal(reply.result?.isError === true, isError);
+    assert.equal(reply.result?.content?.length, 1);
+    assert.ok(reply.result.content[0].text === output, 'primary output must remain intact');
+  }
+});
+
 test('MCP forwards validated PTC deferred contexts only on matched top-level run tools', deadline, async t => {
   const f = await fixture(t);
   for (const name of ['run_code', 'cua_run_code']) {
@@ -1166,10 +1217,22 @@ test('MCP forwards validated PTC deferred contexts only on matched top-level run
   assert.ok(control.content.some(part => part.text === 'keep notice') && control.content.some(part => part.text?.startsWith('<image_resize_notice>')));
   const cost = item => Buffer.byteLength(JSON.stringify(item)) + 1;
   const fill = 'x'.repeat(8 * 1024 * 1024 - 1024 - cost(text('outer ok')) - cost(text('keep notice'))
-    - cost({ type: 'image', data: 'AQ==', mimeType: 'image/png' }) - cost(text('x')) + 1 - 100);
+    - cost({ type: 'image', data: 'AQ==', mimeType: 'image/png' }) - cost(text('x')) + 1 - 300);
   const filled = await call('run_code', [ptc([text(fill), { type: 'image', attachment: plain, offloaded: true }]), reminder],
     { content: mainContent });
   assert.deepEqual(filled.content.slice(0, control.content.length), control.content);
+  const spare = 8 * 1024 * 1024 - 1024 - filled.content.reduce((sum, item) => sum + cost(item), 0);
+  const [, hint] = control.content;
+  const hook = content => ({ role: 'user', source: { kind: 'hooks-codex' }, content });
+  const multi = [text('a'), text('b'.repeat(Math.max(1, spare + 1 - cost(text('a')) - cost(text('')))))];
+  const multiCost = multi.reduce((sum, item) => sum + cost(item), 0);
+  assert.ok(multiCost > spare && multiCost <= spare + cost(hint), 'hook fits only before hint charge');
+  const afterHooks = await call('run_code', [ptc([text(fill), { type: 'image', attachment: plain, offloaded: true }]),
+    reminder, hook(multi), hook([text('ok')])], { content: mainContent });
+  assert.equal(afterHooks.content.length, filled.content.length + 1);
+  for (let i = 0; i < filled.content.length; i++)
+    assert.ok(JSON.stringify(afterHooks.content[i]) === JSON.stringify(filled.content[i]), 'original block unchanged');
+  assert.deepEqual(afterHooks.content.at(-1), text('ok'), 'rejected hook must not consume budget');
   const [, resizeNotice, imageBlock] = control.content;
   const beforeCopy = reads.length;
   const duplicated = await call('run_code', [ptc([{ type: 'image', attachment: structuredClone(imageRef) }])], { content: mainContent });

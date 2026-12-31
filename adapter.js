@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { spawnAgy } from './rpc.js';
-import { buildPrompt, prepareHistory, prepareInput, promptImageTarget, snapshotPrepared, trailingToolUpdateIndex } from './messages.js';
+import { buildPrompt, prepareHistory, prepareInput, PROMPT_PLAIN_LIMIT, promptImageTarget, snapshotPrepared, trailingToolUpdateIndex } from './messages.js';
 import { openSession } from './models.js';
 import { captureToolContext, createBridge } from './mcp.js';
 
@@ -17,7 +17,8 @@ const CATALOG_FAILURE_CODES = new Set([
 ]);
 const IDLE_TIMEOUT_MS = 600_000;
 const MAX_PROCESSES = 8;
-const PARKED_REPLAY_TEXT_LIMIT = 120 * 1024;
+// Ordering only: a text history above the plain prompt budget cannot be replayed cold.
+const PARKED_REPLAY_TEXT_LIMIT = PROMPT_PLAIN_LIMIT;
 const MAX_OUTPUT_CHARS = 4 * 1024 * 1024;
 const MAX_OUTPUT_CHUNKS = 32_768;
 // Preserve small-stream deltas and the first token; batch only a backlog of
@@ -467,6 +468,14 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
     // Ownership is handed to the caller before awaiting spawn.
     void entry.spawn.catch(() => {});
     return entry;
+  }
+
+  // Estimate JSON-escaped text cost only, not the exact cold replay size.
+  function addReplayTextBytes(bytes, text) {
+    const remaining = PARKED_REPLAY_TEXT_LIMIT - bytes;
+    // JSON escaping never makes a UTF-16 string shorter in UTF-8 bytes.
+    if (text.length >= remaining) return PARKED_REPLAY_TEXT_LIMIT;
+    return Math.min(PARKED_REPLAY_TEXT_LIMIT, bytes + Buffer.byteLength(JSON.stringify(text), 'utf8') - 2);
   }
 
   function parkedVictim() {
@@ -1112,13 +1121,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
         if (reusable && !entry.hardToRebuild && assistantText !== undefined) {
           let bytes = skip > 0 ? entry.replayTextBytes ?? 0 : 0;
           if (bytes < PARKED_REPLAY_TEXT_LIMIT) {
-            bytes += Buffer.byteLength(assistantText, 'utf8');
+            bytes = addReplayTextBytes(bytes, assistantText);
             for (const block of prompt) {
               if (bytes >= PARKED_REPLAY_TEXT_LIMIT) break;
-              if (block?.type === 'text') bytes += Buffer.byteLength(block.text, 'utf8');
+              if (block?.type === 'text') bytes = addReplayTextBytes(bytes, block.text);
             }
           }
-          entry.replayTextBytes = Math.min(bytes, PARKED_REPLAY_TEXT_LIMIT);
+          entry.replayTextBytes = bytes;
         }
         if (entry.resumableTools) {
           entry.agentRef = new WeakRef(context.agent);
