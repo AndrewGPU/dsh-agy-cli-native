@@ -383,10 +383,10 @@ function acpArguments(update, tool) {
 
 const TOOL_TEXT_FOLD_BYTES = 8800;
 const ANSI_SEQUENCE = /\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B\u009C]*(?:\u0007|\u001B\\|\u009C)|[PX^_][^\u001B\u009C]*(?:\u001B\\|\u009C)|(?![\[\]PX^_\\])[ -/]*[0-~])|\u009B[0-?]*[ -/]*[@-~]|\u009D[^\u0007\u009C]*(?:\u0007|\u009C|\u001B\\)|[\u0090\u0098\u009E\u009F][^\u001B\u009C]*(?:\u001B\\|\u009C)/g;
-
+// A maxBytes+1 UTF-16 window covers maxBytes UTF-8 bytes; an outer split surrogate stays outside the kept budget.
 function toolTextHead(value, maxBytes) {
   if (maxBytes <= 0) return '';
-  const buffer = Buffer.from(value, 'utf8');
+  const buffer = Buffer.from(value.slice(0, maxBytes + 1), 'utf8');
   if (buffer.length <= maxBytes) return value;
   let end = maxBytes;
   while (end > 0 && (buffer[end] & 0xc0) === 0x80) end--;
@@ -395,7 +395,8 @@ function toolTextHead(value, maxBytes) {
 
 function toolTextTail(value, maxBytes) {
   if (maxBytes <= 0) return '';
-  const buffer = Buffer.from(value, 'utf8');
+  // Same bound as head: the last maxBytes+1 UTF-16 units cover the kept tail.
+  const buffer = Buffer.from(value.slice(-(maxBytes + 1)), 'utf8');
   if (buffer.length <= maxBytes) return value;
   let start = buffer.length - maxBytes;
   while (start < buffer.length && (buffer[start] & 0xc0) === 0x80) start++;
@@ -427,8 +428,7 @@ function cleanToolText(value) {
 const TERMINAL_TOOL_NAMES = new Set(['bash', 'pwsh', 'terminal_open', 'terminal_send', 'terminal_read']);
 
 // Keep half of the remaining budget at each end, with the marker inside it.
-function foldToolText(value) {
-  const total = Buffer.byteLength(value, 'utf8');
+function foldToolText(value, total) {
   if (total <= TOOL_TEXT_FOLD_BYTES) return value;
   const marker = `\n[... ${total} bytes omitted ...]\n`;
   const available = Math.max(0, TOOL_TEXT_FOLD_BYTES - Buffer.byteLength(marker, 'utf8'));
@@ -527,7 +527,8 @@ async function modelContent(result, ctx, signal, goalTag, toolName, requestId) {
       let item;
       if (part?.type === 'text' && typeof part.text === 'string') {
         const text = TERMINAL_TOOL_NAMES.has(toolName) ? cleanToolText(part.text) : part.text;
-        const value = Buffer.byteLength(text, 'utf8') > remaining ? foldToolText(text) : text;
+        const bytes = Buffer.byteLength(text, 'utf8');
+        const value = bytes > remaining ? foldToolText(text, bytes) : text;
         if (failed && !value) continue;
         item = { type: 'text', text: value };
       } else if (!failed && part?.type === 'image') {
@@ -1176,6 +1177,13 @@ export async function createBridge(ctx, toolContext) {
     },
     get withdrawn() { return !!(!closing && live(lease) && lease.withdrawn); },
     get listed() { return !!(!closing && live(lease) && !lease.withdrawn && lease.listed); },
+    get imageSearch() {
+      const current = lease;
+      if (!current || closing || !live(current) || current.withdrawn) return false;
+      const image = current.tools.get('web_search')?.inputSchema?.properties?.image;
+      if (image?.type !== 'object' || image?.properties?.source?.type !== 'string') return false;
+      return isDeclaredNow(ctx.get?.('tools'), current.context, 'web_search');
+    },
     get executed() { return executed; },
     get binarySent() { return binarySent; },
   };

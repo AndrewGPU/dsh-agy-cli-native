@@ -2360,7 +2360,7 @@ for (const mode of ['confirmed', 'delayed', 'withdrawn-1', 'withdrawn-2', 'withd
         const listed = await post(next);
         if (listed.status !== 200 || (await listed.json()).result?.tools?.map(t => t.name).join(',') !== '${listedNames}')
           throw new Error('Delayed discovery failed');
-      }, 30);` : ''}
+      }, ${mode === 'delayed' ? 600 : 30});` : ''}
       ${mode === 'peer-close' ? 'setTimeout(() => process.exit(0), 30);' : ''}
       continue;
     }

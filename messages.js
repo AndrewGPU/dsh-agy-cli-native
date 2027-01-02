@@ -6,6 +6,12 @@ const PROMPT_ATTACHMENT_LIMIT = 8_000_000;
 const MAX_IMAGE_VARIANTS_PER_ID = 2;
 const MAX_FILE_VARIANTS_PER_ID = 2;
 const text = value => ({ type: 'text', text: value });
+const IMAGE_SEARCH_ID = /^sha256:[0-9a-f]{64}$/;
+
+function setImageSearchHint(hints, block, ref) {
+  const id = ref?.attachmentId;
+  if (hints && typeof id === 'string' && IMAGE_SEARCH_ID.test(id)) hints.set(block, `[Image ${id}]`);
+}
 
 function attachmentNote(kind, ref, reason) {
   const label = typeof ref.name === 'string' ? ` ${JSON.stringify(ref.name)}` : '';
@@ -37,8 +43,8 @@ export function setImageResizeNotice(notices, block, ref, image) {
 }
 
 async function attachmentBlock(block, current, {
-  attachments, capabilities, signal, budget, notices, images, files, offloadedText, optionalOffloaded,
-}, role) {
+  attachments, capabilities, signal, budget, notices, images, files, offloadedText, optionalOffloaded, imageHints,
+}, role, hintable = false) {
   const { attachment: ref, type } = block;
   if (!ref || typeof ref.attachmentId !== 'string' || !ref.attachmentId) {
     throw new TypeError('Expected a durable DSH attachment reference.');
@@ -71,6 +77,7 @@ async function attachmentBlock(block, current, {
       budget.remaining -= cached.bytes;
       const projected = { type: 'image', mimeType: cached.mimeType, data: cached.data };
       if (cached.notice !== undefined) notices?.set(projected, cached.notice);
+      if (hintable) setImageSearchHint(imageHints, projected, cached.ref);
       return projected;
     }
     const cachedRef = structuredClone(ref);
@@ -94,6 +101,7 @@ async function attachmentBlock(block, current, {
     const projected = { type: 'image', mimeType: image.mediaType, data };
     setImageResizeNotice(notices, projected, cachedRef, image);
     if (isDeepStrictEqual(cachedRef, ref)) {
+      if (hintable) setImageSearchHint(imageHints, projected, cachedRef);
       const variants = images.get(ref.attachmentId) ?? [];
       if (variants.length >= MAX_IMAGE_VARIANTS_PER_ID) variants.shift();
       variants.push({ ref: cachedRef, maxBytes, bytes: image.data.byteLength,
@@ -207,6 +215,7 @@ function promptEnvelopeBytes(prompt, { sessionId, prefix } = {}) {
 }
 
 // Add only optional notices that still fit in the remaining measured budget.
+// Also carries the lowest-priority image search identifiers.
 // Each inserted text block adds one separator plus its own JSON encoding.
 export function withImageResizeNotices(prompt, notices, remaining = Infinity) {
   if (!notices?.size) return prompt;
@@ -233,13 +242,13 @@ function measurePrompt(prompt, envelope) {
   return Buffer.byteLength(measured, 'utf8') + promptEnvelopeBytes(prompt, envelope);
 }
 
-function budgetPrompt(prompt, hasToolHistory, notices, optionalOffloaded, envelope, onOffloaded) {
+function budgetPrompt(prompt, hasToolHistory, notices, optionalOffloaded, envelope, onOffloaded, imageHints) {
   const limit = hasToolHistory ? PROMPT_TOOL_LIMIT : PROMPT_PLAIN_LIMIT;
   const bytes = measurePrompt(prompt, envelope);
   if (bytes > limit) throw promptTooLarge();
   // Reserve exactly the notices the legacy prompt would have included.
   const reserved = withImageResizeNotices(prompt, notices, limit - bytes);
-  if (!optionalOffloaded?.size) return reserved;
+  if (!optionalOffloaded?.size && !imageHints?.size) return reserved;
   let remaining = limit - bytes;
   if (reserved !== prompt) {
     let index = 0;
@@ -248,17 +257,18 @@ function budgetPrompt(prompt, hasToolHistory, notices, optionalOffloaded, envelo
       else remaining -= 1 + Buffer.byteLength(JSON.stringify(block), 'utf8');
     }
   }
-  return reserved.map(block => {
+  const resolved = optionalOffloaded?.size ? reserved.map(block => {
     const info = optionalOffloaded.get(block);
     if (!info) return block;
-    const { projected, hint } = info;
-    const cost = Buffer.byteLength(JSON.stringify(projected), 'utf8')
+    const { projected: replacement, hint } = info;
+    const cost = Buffer.byteLength(JSON.stringify(replacement), 'utf8')
       - Buffer.byteLength(JSON.stringify(block), 'utf8');
     if (cost > remaining) return block;
     remaining -= cost;
     onOffloaded?.(hint);
-    return projected;
-  });
+    return replacement;
+  }) : reserved;
+  return withImageResizeNotices(resolved, imageHints, remaining);
 }
 
 const validToolName = name => typeof name === 'string' && name.trim().length > 0;
@@ -359,7 +369,7 @@ function toolUpdateNames(role, blocks, start) {
 /** ACP prompt blocks; role labels describe replay context, not ACP role privileges. */
 export async function buildPrompt(messages, {
   attachments, capabilities, signal, offloadedText, onOffloaded, omitSupersededRuntimeContext = false,
-  outboundBudget = false, unsentFrom, envelope, onRuntimeContext,
+  outboundBudget = false, unsentFrom, envelope, onRuntimeContext, imageSearch = false,
 } = {}) {
   if (!Array.isArray(messages)) throw new TypeError('Expected DSH messages.');
   const current = requestUserIndex(messages);
@@ -367,8 +377,9 @@ export async function buildPrompt(messages, {
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
   const trailingUpdate = trailingToolUpdateIndex(messages);
+  const imageHints = typeof imageSearch === 'function' ? new Map() : undefined;
   const options = { attachments, capabilities, signal, offloadedText, budget: { remaining: PROMPT_ATTACHMENT_LIMIT },
-    notices: new Map(), images: new Map(), files: new Map(), optionalOffloaded: new Map() };
+    notices: new Map(), images: new Map(), files: new Map(), optionalOffloaded: new Map(), imageHints };
   // Only a validated, still-unsent tail can hold several current real user requests.
   // A positive boundary keeps prior answered history historical during a fallback replay.
   // A trailing developer tool update was already strictly validated by requestUserIndex;
@@ -384,10 +395,11 @@ export async function buildPrompt(messages, {
   // Budget the newest request first; earlier new requests may only use what remains.
   const prepared = new Map();
   if (batch && Array.isArray(messages[current].content)) {
+    const currentHints = imageHints !== undefined && isRealUser(messages[current]);
     for (const [index, block] of messages[current].content.entries()) {
       if (block?.type !== 'image' && block?.type !== 'file') continue;
       signal?.throwIfAborted();
-      prepared.set(index, await attachmentBlock(block, true, options, 'user'));
+      prepared.set(index, await attachmentBlock(block, true, options, 'user', currentHints));
     }
   }
   const prompt = [];
@@ -406,6 +418,7 @@ export async function buildPrompt(messages, {
     }
     const parts = [];
     const active = index === current || (batch && index >= unsentFrom && isRealUser(message));
+    const hintable = imageHints !== undefined && role === 'user' && active && isRealUser(message);
     let label = '';
     switch (role) {
       case 'system': case 'developer':
@@ -438,7 +451,7 @@ export async function buildPrompt(messages, {
           break;
         case 'image': case 'file':
           parts.push(index === current && prepared.has(i)
-            ? prepared.get(i) : await attachmentBlock(block, active, options, role));
+            ? prepared.get(i) : await attachmentBlock(block, active, options, role, hintable));
           break;
         case 'tool-call':
           if (role !== 'assistant' || ![block.id, block.name, block.arguments].every(v => typeof v === 'string')) {
@@ -475,12 +488,21 @@ export async function buildPrompt(messages, {
       prompt.push(...parts);
     }
   }
-  if (outboundBudget) return budgetPrompt(prompt, hasToolHistory, options.notices, options.optionalOffloaded, envelope, onOffloaded);
-  return withImageResizeNotices(prompt.map(block => {
+  let hints;
+  if (imageHints?.size) {
+    try {
+      if (imageSearch() === true) hints = imageHints;
+    } catch { /* An optional hint never fails the prompt. */ }
+  }
+  if (outboundBudget) {
+    return budgetPrompt(prompt, hasToolHistory, options.notices, options.optionalOffloaded, envelope, onOffloaded, hints);
+  }
+  const resolved = withImageResizeNotices(prompt.map(block => {
     const info = options.optionalOffloaded.get(block);
     if (info) onOffloaded?.(info.hint);
     return info?.projected ?? block;
   }), options.notices);
+  return withImageResizeNotices(resolved, hints);
 }
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');

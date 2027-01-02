@@ -912,3 +912,48 @@ test('protects the last real user message when the history ends with a tool resu
     { role: 'tool', toolCallId: 'call-2', content: [text('result')] },
   ], { outboundBudget: true }), { code: 'AGY_PROMPT_TOO_LARGE' });
 });
+
+test('adds image search identifiers only to delivered current real-user images within optional budgets', async () => {
+  const realUser = (...content) => ({ role: 'user', source: { kind: 'user' }, content });
+  const hint = `[Image ${image.attachment.attachmentId}]`;
+  const shown = { type: 'image', mimeType: 'image/png', data: 'AQ==' }, blank = { ...shown, data: '' };
+  const hintCost = 1 + Buffer.byteLength(JSON.stringify(text(hint)), 'utf8');
+  let reads = 0;
+  const options = { capabilities: { image: true }, imageSearch: () => true, attachments: { async readImageRequest(ref) {
+    reads += 1;
+    return { data: Uint8Array.of(1), mediaType: 'image/png',
+      ...(ref.coordinateSpace ? { width: 960, height: 600 } : {}) };
+  } } };
+  const expect = async (messages, overrides, expected) => assert.deepEqual(
+    await buildPrompt(messages, { ...options, ...overrides }), expected);
+  await expect([realUser(image)], {}, [text(hint), shown]);
+  await expect([realUser(image)], { imageSearch: () => false }, [shown]);
+  const invalid = { ...image, attachment: { ...image.attachment, attachmentId: `sha256:${'A'.repeat(64)}` } };
+  await expect([realUser(invalid)], {}, [shown]);
+  const history = await buildPrompt([realUser(image), { role: 'assistant', content: [text('answer')] },
+    realUser(text('next'))], options);
+  assert.ok(!history.some(block => block.type === 'text' && block.text.includes('[Image ')));
+  await expect([realUser(image, structuredClone(image))], {}, [text(hint), shown, text(hint), shown]);
+  assert.equal(reads, 4);
+  const base = Buffer.byteLength(JSON.stringify([text(''), blank]), 'utf8') + 512;
+  const fill = remaining => 'x'.repeat(140_000 - base - remaining);
+  const budget = { outboundBudget: true }, imageBlock = { ...image, attachment: { ...image.attachment } };
+  await expect([realUser(text(fill(hintCost)), imageBlock)], budget, [text(fill(hintCost)), text(hint), shown]);
+  await expect([realUser(text(fill(hintCost - 1)), imageBlock)], budget, [text(fill(hintCost - 1)), shown]);
+  const scaled = { ...imageBlock, attachment: { ...imageBlock.attachment, coordinateSpace: { width: 1440, height: 900 } } };
+  const noticeCost = 1 + Buffer.byteLength(JSON.stringify(text(resizeNotice)), 'utf8');
+  await expect([realUser(text(fill(noticeCost)), scaled)], budget, [text(fill(noticeCost)), text(resizeNotice), shown]);
+  await expect([realUser(text(fill(noticeCost + hintCost)), scaled)], budget,
+    [text(fill(noticeCost + hintCost)), text(resizeNotice), text(hint), shown]);
+  const offloaded = { ...image, offloaded: true }, fallback = text('[image (3 bytes): offloaded by host; bytes not included]');
+  const official = 'y'.repeat(400);
+  const offloadedBase = Buffer.byteLength(JSON.stringify([text(''), fallback, blank]), 'utf8') + 512;
+  const offloadedCost = Buffer.byteLength(JSON.stringify(text(official)), 'utf8')
+    - Buffer.byteLength(JSON.stringify(fallback), 'utf8');
+  const offloadedFill = remaining => 'x'.repeat(140_000 - offloadedBase - remaining);
+  const offloadedOptions = { ...budget, offloadedText: block => block === offloaded ? official : undefined };
+  await expect([realUser(text(offloadedFill(offloadedCost)), offloaded, imageBlock)], offloadedOptions,
+    [text(offloadedFill(offloadedCost)), text(official), shown]);
+  await expect([realUser(text(offloadedFill(offloadedCost + hintCost)), offloaded, imageBlock)], offloadedOptions,
+    [text(offloadedFill(offloadedCost + hintCost)), text(official), text(hint), shown]);
+});

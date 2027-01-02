@@ -924,7 +924,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
           }
           if (!entry.rpc.closed && !entry.bridge.listed && !entry.bridge.withdrawn) {
             // The resumed CLI can deliver its first tool list just after ACP confirms.
-            await waitFor(entry.bridge.waitListed(400), scoped);
+            await waitFor(entry.bridge.waitListed(1500), scoped);
             checkLive(scoped);
           }
           if (entry.bridge.withdrawn) throw failure('AGY_TOOL_CONTEXT_UNAVAILABLE');
@@ -969,6 +969,7 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
           onRuntimeContext(parts) { runtimeParts = new Set(parts); },
           unsentFrom: boundaryHistory ? boundaryHistory.length - skip : undefined,
           envelope: { sessionId, prefix: toolNotice },
+          imageSearch: entry.bridge ? () => entry.bridge?.imageSearch === true : undefined,
         }), scoped);
       } catch (error) {
         // A verified prefix is still safe to park after a local build failure:

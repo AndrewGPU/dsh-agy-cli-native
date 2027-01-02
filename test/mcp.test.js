@@ -1402,3 +1402,23 @@ test('MCP strips terminal noise only for exact host terminal outputs, preserves 
   assert.ok(!folded.text.includes('\uFFFD'));
   assert.ok(Buffer.byteLength(folded.text, 'utf8') <= 8800);
 });
+
+test('imageSearch requires a live authorized web_search with image.source', deadline, async t => {
+  const f = await fixture(t);
+  const web = { name: 'web_search', description: 'search', parameters: { type: 'object',
+    properties: { queries: { type: 'array', items: { type: 'string' } } } } };
+  f.visible.set(web.name, web); f.toolStep.declarations.push(web); f.options.tools.push(web);
+  await f.assemble();
+  assert.equal(f.bridge.imageSearch, false);
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.equal(f.bridge.imageSearch, false, 'query-only schema');
+  web.parameters = { type: 'object', properties: { image: { type: 'object', properties: { source: { type: 'string' } } } } };
+  assert.equal(f.bridge.bind(f.options), true);
+  assert.equal(f.bridge.listed, false);
+  assert.equal(f.bridge.imageSearch, true, 'cold start');
+  assert.equal(f.calls.length, 0);
+  f.visible.delete('web_search');
+  assert.equal(f.bridge.imageSearch, false, 'revoked without rebind');
+  f.controller.abort();
+  assert.equal(f.bridge.imageSearch, false, 'expired');
+});
