@@ -317,6 +317,20 @@ const isRuntimeContextSnapshot = message => message?.source?.kind === 'runtime-c
   && message.source.form === 'snapshot' && isHostContext(message)
   && message.content.every(block => block.text.trim() !== '');
 
+// A complete replacement catalog can only supersede earlier ones whose whole lines remain, in order.
+const isCatalogUpdate = message => message?.role === 'user' && Array.isArray(message.content)
+  && message.source?.kind === 'skill-catalog' && message.source.form === 'catalog'
+  && message.source.complete === true
+  && message.content.length === 1 && message.content[0]?.type === 'text'
+  && typeof message.content[0].text === 'string' && message.content[0].text.trim() !== '';
+
+function catalogSupersedes(laterLines, earlierText) {
+  const lines = earlierText.split('\n');
+  let at = 0;
+  for (const line of laterLines) if (line === lines[at]) at++;
+  return at === lines.length;
+}
+
 // Return only a strictly valid trailing tool update, optionally before snapshots.
 export function trailingToolUpdateIndex(messages, end = messages.length) {
   let index = end - 1;
@@ -376,6 +390,7 @@ export async function buildPrompt(messages, {
   const plain = messages.length === 1 && current === 0;
   // Prompt-only rendering choice: the caller's full history still supplies the reuse fingerprint.
   const latestRuntimeContext = omitSupersededRuntimeContext === true ? messages.findLastIndex(isRuntimeContextSnapshot) : -1;
+  let latestCatalog, catalogLines;
   const trailingUpdate = trailingToolUpdateIndex(messages);
   const imageHints = typeof imageSearch === 'function' ? new Map() : undefined;
   const options = { attachments, capabilities, signal, offloadedText, budget: { remaining: PROMPT_ATTACHMENT_LIMIT },
@@ -411,6 +426,19 @@ export async function buildPrompt(messages, {
     if (index < latestRuntimeContext && isRuntimeContextSnapshot(message)) {
       leading = false; // The skipped user snapshot still ended leading context in the full transcript.
       continue;
+    }
+    if (omitSupersededRuntimeContext === true && isCatalogUpdate(message)) {
+      if (latestCatalog === undefined) {
+        latestCatalog = messages.findLastIndex(candidate => candidate?.role === 'user'
+          && candidate.source?.kind === 'skill-catalog');
+        const last = messages[latestCatalog];
+        if (isCatalogUpdate(last)) catalogLines = last.content[0].text.split('\n');
+      }
+      if (catalogLines && index < latestCatalog
+          && catalogSupersedes(catalogLines, message.content[0].text)) {
+        leading = false; // The skipped replacement still ended leading context in the full transcript.
+        continue;
+      }
     }
     const { role, content, toolCallId, isError } = message ?? {};
     if (!['system', 'developer', 'user', 'assistant', 'tool'].includes(role) || !Array.isArray(content)) {
@@ -562,6 +590,7 @@ function updateInputHash(hash, message, leading) {
     : (isHostContext(message) || isEmptyRetry(message)) ? [role, message.source.kind, message.source.form, visible]
     : role === 'user' ? [role, isRealUser(message), visible]
     : [role, visible];
+  if (role === 'user' && message?.source?.kind === 'skill-catalog') entry.push(isCatalogUpdate(message));
   hash.update(JSON.stringify(entry)).update('\n');
   return true;
 }

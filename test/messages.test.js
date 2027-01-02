@@ -360,6 +360,58 @@ test('cold replay omits only superseded pure-text runtime-context snapshots when
   assert.equal(prefixLength(changed, prior), 0);
 });
 
+test('cold replay omits only superseded complete replacement catalogs when enabled', async () => {
+  const catalog = (body, complete = false) => ({ role: 'user', content: [text(body)],
+    source: { kind: 'skill-catalog', form: 'catalog', ...(complete ? { complete: true } : {}) } });
+  const initial = catalog('initial\n- a');
+  const first = catalog('catalog\n- a\n- b', true);
+  const second = catalog('catalog\n- a\n- b\n- c', true);
+  const enabled = { omitSupersededRuntimeContext: true };
+  const messages = [user(text('one')), initial, first, user(text('two')), second];
+  const full = await buildPrompt(messages);
+  const optimized = await buildPrompt(messages, enabled);
+  assert.notDeepEqual(optimized, full);
+  assert.deepEqual(optimized, await buildPrompt(messages.filter(message => message !== first), enabled));
+  // A skipped replacement still ends leading context for later system/developer messages.
+  const leading = [first, { role: 'system', content: [text('system')] }, user(text('three')), second];
+  assert.equal((await buildPrompt(leading, enabled))[0].text, '[Historical system message — context only]\nsystem');
+  // Duplicate/extra line, changed line, attachment, non-complete flag and other sources stay.
+  for (const earlier of [
+    catalog('catalog\n- a\n- a', true),
+    catalog('catalog\n- a\n- x', true),
+    { ...catalog('catalog\n- a\n- b', true), content: [text('catalog\n- a\n- b'), { type: 'image', attachment: { attachmentId: 'x' } }] },
+    catalog('catalog\n- a\n- b'),
+    { role: 'user', content: [text('catalog\n- a\n- b')], source: { kind: 'skill-invocation', form: 'instructions' } },
+  ]) {
+    const rows = [user(text('one')), initial, earlier, user(text('two')), second];
+    assert.deepEqual(await buildPrompt(rows, enabled), await buildPrompt(rows));
+  }
+  // An invalid or incomplete last catalog disables the optimization entirely.
+  for (const last of [
+    initial,
+    catalog('catalog\n- a\n- b\n- c'),
+    { ...second, content: [text('catalog\n- a\n- b\n- c'), { type: 'image', attachment: { attachmentId: 'x' } }] },
+    { ...second, source: { kind: 'skill-catalog', form: 'instructions', complete: true } },
+  ]) {
+    const rows = [user(text('one')), initial, first, user(text('two')), last];
+    assert.deepEqual(await buildPrompt(rows, enabled), await buildPrompt(rows));
+  }
+  // Missing incomplete (complete bit) and explicit null incomplete never share a reuse fingerprint.
+  const missing = catalog('catalog\n- a', true);
+  const prior = snapshot([user(text('one')), missing], 'reply');
+  const explicitNull = { ...missing, source: { kind: 'skill-catalog', form: 'catalog', incomplete: null } };
+  const replay = (catalogMessage) => [user(text('one')), catalogMessage,
+    { role: 'assistant', content: [text('reply')] }, user(text('two'))];
+  assert.equal(prefixLength(replay(explicitNull), prior), 0);
+  assert.equal(prefixLength(replay(missing), prior), 3);
+  const mixed = structuredClone(missing);
+  mixed.content.push({ type: 'reasoning', text: 'hidden' });
+  assert.equal(prefixLength(replay(mixed), prior), 0);
+  const changed = structuredClone(missing);
+  changed.content[0].text += ' changed';
+  assert.equal(prefixLength(replay(changed), prior), 0);
+});
+
 test('prefix reuse checks every input and trailing role without caching mutable messages', () => {
   const first = user(text('before'));
   const last = user(text('request'));

@@ -665,7 +665,13 @@ export function createAdapter(LlmAdapter, ctx, configSource = {}, dshLlm = {}) {
     }
     if (!source || typeof source !== 'object' || Array.isArray(source)) return;
     const { kind, form } = source;
-    if (typeof kind !== 'string' || (form !== undefined && typeof form !== 'string')) return;
+    if (typeof kind !== 'string') return;
+    if (kind === 'skill-catalog') {
+      const projected = form === undefined || typeof form !== 'string' ? { kind } : { kind, form };
+      if (form === 'catalog' && source.update === true && !Object.hasOwn(source, 'incomplete')) projected.complete = true;
+      return projected;
+    }
+    if (form !== undefined && typeof form !== 'string') return;
     return form === undefined ? { kind } : { kind, form };
   }
 

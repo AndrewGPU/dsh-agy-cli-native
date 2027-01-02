@@ -304,24 +304,32 @@ function compactLargeCatalog(tools, wireDelta) {
   // intact when this alone brings the original (or prefixed) estimate under
   // the limit. Stop in catalog order as soon as the larger estimate fits.
   for (const tool of tools.values()) {
+    if (PTC_TOOLS.has(tool.name) || KEEP_FULL_TOOLS.has(tool.name) || deduped.has(tool)) continue;
     const description = tool.description;
-    if (!PTC_TOOLS.has(tool.name) && !KEEP_FULL_TOOLS.has(tool.name) && !deduped.has(tool)) {
-      tool.description = compactDescription(tool.description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
-    }
+    const nextDescription = compactDescription(description, own(KEEP_USAGE_RULES, tool.name) ? KEEP_USAGE_RULES[tool.name] : undefined);
+    if (nextDescription === description) continue;
+    let nextSchema = tool.inputSchema;
+    let delta = jsonBytes(nextDescription) - jsonBytes(description);
     const schemaDescription = paragraphDescriptions.get(tool);
-    if (schemaDescription !== undefined && tool.description !== schemaDescription &&
-        !hasParagraphDescription(tool.description, schemaDescription)) {
-      tool.inputSchema = { description: schemaDescription, ...tool.inputSchema };
-      needed += descriptionBytes(schemaDescription);
+    if (schemaDescription !== undefined && nextDescription !== schemaDescription &&
+        !hasParagraphDescription(nextDescription, schemaDescription)) {
+      nextSchema = { description: schemaDescription, ...nextSchema };
+      delta += descriptionBytes(schemaDescription);
     }
-    if (own(tool.inputSchema, 'description') && typeof tool.inputSchema.description === 'string' &&
-        tool.inputSchema.description === tool.description) {
-      needed -= descriptionBytes(tool.inputSchema.description);
-      delete tool.inputSchema.description;
+    if (own(nextSchema, 'description') && typeof nextSchema.description === 'string' &&
+        nextSchema.description === nextDescription) {
+      delta -= descriptionBytes(nextSchema.description);
+      const { description: _duplicate, ...rest } = nextSchema;
+      nextSchema = rest;
     }
     // Only these two strings can change. Count their JSON-escaped UTF-8 bytes
     // without serializing the schema or the entire catalog on every iteration.
-    if (description !== tool.description) needed += jsonBytes(tool.description) - jsonBytes(description);
+    // Keep the deduped structure when shortening plus restoring would not shrink it.
+    if (delta < 0) {
+      tool.description = nextDescription;
+      tool.inputSchema = nextSchema;
+      needed += delta;
+    }
     if (needed <= 0) return;
   }
   const budget = { needed };

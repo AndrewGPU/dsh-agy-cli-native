@@ -886,7 +886,9 @@ test('catalog dedupe is exact, preserves safety text, and removes only a complet
     ['leading paragraph restored after compression', lostLead, 'Read files. Extra context.', false, false, 'Read files.'],
     ['trailing paragraph restored after compression', `${'detail. '.repeat(8192)}\n\nTail context.`, 'Tail context.', false, false, 'detail.'],
     ['middle paragraph dedupes before threshold', `Intro.\n\n${'middle. '.repeat(4500)}\n\nTail.`, 'middle. '.repeat(4500), true],
-    ['middle paragraph restored after compression', `Intro.\n\n${'middle. '.repeat(8192)}\n\nTail.`, 'middle. '.repeat(8192), false, true, 'Intro.'],
+    ['middle paragraph kept when restoring would grow the catalog', `Intro.\n\n${'middle. '.repeat(8192)}\n\nTail.`, 'middle. '.repeat(8192), true, true],
+    ['middle paragraph restored after compression', `Intro.\n\n${'middle. '.repeat(8192)}\n\nTail context with enough extra words.`, 'middle. '.repeat(8192), false, true, 'Intro.'],
+    ['equal-width middle paragraph restore is not applied', `Intro.\n\n${'middle. '.repeat(8192)}\n\nTail tip.`, 'middle. '.repeat(8192), true, true],
     ['single-line description becomes exact after compression', `Read files. ${'detail. '.repeat(8192)}`, 'Read files.', true, false, 'Read files.'],
     ['unique safety schema over budget', large, 'Security: Never expose secrets.', false, false, safety],
   ];
@@ -941,9 +943,10 @@ test('catalog schema compaction stops at the UTF-8 byte boundary', deadline, asy
 });
 
 test('catalog schema stops within a tool, including description-only objects', deadline, async t => {
-  for (const extra of [0, 1]) {
+  for (const [extra, description] of [[0], [1], [0, 'Read.\n\nTail context.']]) {
     const f = await fixture(t);
     const tool = f.allowed;
+    if (description) tool.description = description;
     tool.parameters = { type: 'object', properties: {
       first: { description: '中文\n"\\', unused: undefined },
       second: { type: 'string', description: 'second' },
@@ -951,6 +954,7 @@ test('catalog schema stops within a tool, including description-only objects', d
       padding: { enum: [''] },
     } };
     const expected = [{ name: tool.name, description: tool.description, inputSchema: structuredClone(tool.parameters) }];
+    if (description) tool.parameters.description = 'Tail context.';
     expected[0].inputSchema.properties.first = {};
     const bytes = value => Buffer.byteLength(JSON.stringify(value));
     const prefix = Buffer.byteLength('mcp_' + f.bridge.server.name + '_');
